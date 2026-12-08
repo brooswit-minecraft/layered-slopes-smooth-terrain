@@ -36,6 +36,7 @@ public class SmoothSlopesMod {
         NeoForge.EVENT_BUS.addListener(SmoothSlopesMod::onServerAboutToStart);
         NeoForge.EVENT_BUS.addListener(SmoothSlopesListener::onChunkLoad);
         NeoForge.EVENT_BUS.addListener(SmoothSlopesListener::onLevelTick);
+        NeoForge.EVENT_BUS.addListener(SmoothSlopesListener::onLevelUnload);
         LOGGER.info("Smooth Slopes loaded");
     }
 

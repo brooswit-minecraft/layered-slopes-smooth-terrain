@@ -1,10 +1,9 @@
 package io.github.brooswitminecraft.smoothslopes;
 
 import java.util.ArrayDeque;
-import java.util.ArrayList;
 import java.util.Deque;
-import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
@@ -31,48 +30,53 @@ import net.neoforged.neoforge.event.tick.LevelTickEvent;
  * one level tick: the chunk position is only queued on load, and drained on that level's
  * {@link LevelTickEvent.Post}.
  *
- * <p>MINECRAFT-619 live findings, both against the real queue/tick lifecycle rather than just a
- * single boot:
+ * <p>MINECRAFT-619 live findings against the real queue/tick/chunk lifecycle, not just a single
+ * boot:
  * <ul>
  * <li>Draining the entire queue in one tick re-creates exactly the unbounded-tick/watchdog risk
- * the ticket's own "prevent expensive repeat scanning" requirement warns against -- pregeneration
- * or fast exploration can enqueue arbitrarily many chunks between two ticks.
- * <li>Wroosbit review: a chunk bounded-queued for a later tick can unload again before its turn
- * (same pregeneration/fast-exploration case). Calling {@link ChunkSmoothing#smooth} on it anyway
- * forces it to reload from the main thread -- the exact blocking/watchdog path this listener
+ * the ticket's own "prevent expensive repeat scanning" requirement warns against.
+ * <li>A chunk bounded-queued for a later tick can unload again before its turn (pregeneration or
+ * fast exploration faster than the per-tick cap). Calling {@link ChunkSmoothing#smooth} on it
+ * anyway forces a reload from the main thread -- the exact blocking/watchdog path this listener
  * exists to avoid -- while simply dropping it would mean a genuinely new chunk is never smoothed
- * at all (a later natural reload is not {@code isNewChunk()}, so {@link #onChunkLoad} would never
- * see it again).
+ * at all.
+ * <li>Re-checking an unloaded position's readiness every tick (even bounded to a small number per
+ * tick) is itself the "repeated per-tick spin" the ticket's requirement excludes: for a
+ * pregenerator or fast explorer that outruns the per-tick cap and then moves on without
+ * revisiting, positions accumulate without bound and get rechecked forever.
  * </ul>
- * {@link #drain} answers both: it bounds how many chunks are actually smoothed per tick to
- * {@link #MAX_CHUNKS_PER_TICK}, and separately bounds how many queued positions are even
- * inspected per tick to {@link #MAX_CHUNKS_INSPECTED_PER_TICK} (inspection is just a cheap
- * {@code hasChunk} check, far cheaper than smoothing, but still bounded so an enormous backlog
- * cannot itself make a tick expensive). A position whose chunk is not currently loaded is neither
- * smoothed nor dropped -- it goes back on the queue and is re-inspected on a later tick, so
- * whenever that chunk is next loaded (new generation or an ordinary reload; {@link #onLevelTick}
- * does not care which) it is finally smoothed exactly once. {@link #onLevelUnload} drops a level's
- * own queue entirely when that level unloads (including server shutdown), so nothing lingers
- * referencing a level that no longer exists.
+ * This is solved by making the deferral event-driven rather than polled: an unloaded position
+ * leaves the active {@link #drain}-ed queue entirely and sits in {@link #DEFERRED} -- costing
+ * nothing on any tick -- until an ordinary (not necessarily {@code isNewChunk()}) {@code
+ * ChunkEvent.Load} actually names that exact position again, at which point {@link #onChunkLoad}
+ * moves it back onto the active queue for the next tick's bounded drain. {@link #onLevelUnload}
+ * drops both a level's active queue and its deferred set when that level unloads (including
+ * server shutdown), so nothing lingers referencing a level that no longer exists.
  */
 public final class SmoothSlopesListener {
     /** How many queued chunks {@link #onLevelTick} actually smooths per level per tick. */
     static final int MAX_CHUNKS_PER_TICK = 16;
-    /** How many queued positions {@link #onLevelTick} even checks {@code hasChunk} for per level per tick. */
-    static final int MAX_CHUNKS_INSPECTED_PER_TICK = 64;
 
     private static final Map<ServerLevel, Deque<ChunkPos>> PENDING = new ConcurrentHashMap<>();
+    private static final Map<ServerLevel, Set<ChunkPos>> DEFERRED = new ConcurrentHashMap<>();
 
     private SmoothSlopesListener() {}
 
     public static void onChunkLoad(ChunkEvent.Load event) {
-        if (!event.isNewChunk()) {
-            return;
-        }
         if (!(event.getLevel() instanceof ServerLevel serverLevel)) {
             return;
         }
-        PENDING.computeIfAbsent(serverLevel, l -> new ArrayDeque<>()).add(event.getChunk().getPos());
+        ChunkPos pos = event.getChunk().getPos();
+        if (event.isNewChunk()) {
+            PENDING.computeIfAbsent(serverLevel, l -> new ArrayDeque<>()).add(pos);
+            return;
+        }
+        // An ordinary reload: only relevant if this exact position was parked waiting for one --
+        // reactivate it onto the active queue instead of ever having polled for it.
+        Set<ChunkPos> deferred = DEFERRED.get(serverLevel);
+        if (deferred != null && deferred.remove(pos)) {
+            PENDING.computeIfAbsent(serverLevel, l -> new ArrayDeque<>()).add(pos);
+        }
     }
 
     public static void onLevelTick(LevelTickEvent.Post event) {
@@ -83,45 +87,44 @@ public final class SmoothSlopesListener {
         if (queue == null) {
             return;
         }
-        drain(queue, MAX_CHUNKS_PER_TICK, MAX_CHUNKS_INSPECTED_PER_TICK,
+        Set<ChunkPos> deferred = DEFERRED.computeIfAbsent(serverLevel, l -> ConcurrentHashMap.newKeySet());
+        drain(queue, MAX_CHUNKS_PER_TICK,
                 pos -> serverLevel.hasChunk(pos.x, pos.z),
-                pos -> ChunkSmoothing.smooth(serverLevel, pos));
+                pos -> ChunkSmoothing.smooth(serverLevel, pos),
+                deferred::add);
     }
 
     public static void onLevelUnload(LevelEvent.Unload event) {
         if (event.getLevel() instanceof ServerLevel serverLevel) {
             PENDING.remove(serverLevel);
+            DEFERRED.remove(serverLevel);
         }
     }
 
     /**
      * Pure queue-draining logic, free of Minecraft types so it is unit-testable without booting.
-     * Removes items from the front of {@code queue}, in order, inspecting at most
-     * {@code maxInspected} of them; an item {@code isReady} rejects is put back on the queue
-     * (preserving its relative order) rather than being processed or dropped, so it is retried on
-     * a later call instead of being lost. At most {@code maxProcessed} ready items are actually
-     * processed.
+     * Removes up to {@code max} items from the front of {@code queue}, in order: a ready one is
+     * processed; a not-ready one is handed to {@code defer} and otherwise forgotten by this
+     * method -- it is the caller's job (here, {@link #onChunkLoad}) to ever bring it back, so an
+     * item that stays not-ready is never re-inspected by a later {@code drain} call at all, unlike
+     * simply leaving it on the queue.
      *
      * @return how many items were actually processed
      */
-    static <T> int drain(Deque<T> queue, int maxProcessed, int maxInspected, Predicate<T> isReady, Consumer<T> action) {
-        List<T> notReady = new ArrayList<>();
+    static <T> int drain(Deque<T> queue, int max, Predicate<T> isReady, Consumer<T> action, Consumer<T> defer) {
         int processed = 0;
-        int inspected = 0;
-        while (processed < maxProcessed && inspected < maxInspected) {
+        while (processed < max) {
             T item = queue.poll();
             if (item == null) {
                 break;
             }
-            inspected++;
             if (isReady.test(item)) {
                 action.accept(item);
                 processed++;
             } else {
-                notReady.add(item);
+                defer.accept(item);
             }
         }
-        queue.addAll(notReady);
         return processed;
     }
 }

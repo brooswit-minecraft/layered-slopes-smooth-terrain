@@ -5,10 +5,12 @@ bump: patch
   drop) a queued chunk that unloaded again before its turn -- processing it anyway forced a reload
   from the main thread, recreating the ServerHangWatchdog risk this listener exists to avoid, while
   dropping it meant a genuinely new chunk could go unsmoothed forever. A queued position is now
-  only smoothed while its chunk is actually loaded; one still unloaded goes back on the queue
-  (never dropped) and is retried whenever it next becomes loaded, new generation or an ordinary
-  reload alike. How many positions are even checked for readiness per tick is itself bounded
-  separately from how many are actually smoothed, so a large backlog of still-unloaded chunks
-  cannot make a tick expensive either. A level's queue is also dropped entirely when that level
-  unloads (including server shutdown), so nothing lingers referencing a level that no longer
-  exists.
+  only smoothed while its chunk is actually loaded.
+- An unloaded position is no longer left on the active queue to be re-checked every tick either --
+  that was itself an unbounded, repeated per-tick scan for a pregenerator or fast explorer that
+  outruns the per-tick cap and never revisits. Deferral is event-driven instead: an unloaded
+  position is parked and costs nothing on any later tick, and is only reactivated by an actual
+  chunk-load event naming that exact position again (new generation or an ordinary reload alike),
+  at which point it rejoins the active queue for the next tick's bounded drain.
+- A level's active queue and parked set are both dropped entirely when that level unloads
+  (including server shutdown), so nothing lingers referencing a level that no longer exists.

@@ -6,33 +6,46 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
 import org.junit.jupiter.api.Test;
 
 /**
- * MINECRAFT-619 live findings: {@link SmoothSlopesListener#onLevelTick} must never (a) drain its
- * whole per-level queue in one tick -- pregeneration/fast exploration can enqueue arbitrarily many
- * chunks between ticks, and processing all of them synchronously recreates the exact
- * ServerHangWatchdog risk an earlier version actually hit -- or (b) process (or drop) a queued
- * position whose chunk has unloaded again before its turn (Wroosbit review): processing it anyway
- * forces a reload from the main thread, the same blocking risk; dropping it means a genuinely new
- * chunk is never smoothed at all, since a later ordinary reload is not {@code isNewChunk()}. This
- * exercises {@link SmoothSlopesListener#drain} directly against a plain queue and a fake
- * readiness predicate, with no Minecraft types involved at all.
+ * MINECRAFT-619 live findings against the real queue/tick/chunk lifecycle, not just a single
+ * boot:
+ * <ul>
+ * <li>{@link SmoothSlopesListener#onLevelTick} must never drain its whole per-level queue in one
+ * tick -- pregeneration/fast exploration can enqueue arbitrarily many chunks between ticks, and
+ * processing all of them synchronously recreates the exact ServerHangWatchdog risk an earlier
+ * version actually hit.
+ * <li>A queued position whose chunk unloads again before its turn must be neither processed
+ * (forces a reload from the main thread -- the same blocking risk) nor dropped (a genuinely new
+ * chunk would never be smoothed, since a later ordinary reload is not {@code isNewChunk()}).
+ * <li>Wroosbit review: simply leaving an unloaded position on the active queue to be re-checked
+ * every tick is itself the "repeated per-tick spin" the ticket excludes -- for a pregenerator or
+ * fast explorer outrunning the per-tick cap and never revisiting, positions accumulate without
+ * bound and get rechecked forever. The deferral must be event-driven: an unloaded position is
+ * parked and costs nothing on any later tick, reactivated only by an actual reload event naming
+ * that exact position.
+ * </ul>
+ * This exercises {@link SmoothSlopesListener#drain} directly against a plain queue, a fake
+ * readiness predicate and a fake "park it" sink, with no Minecraft types involved at all.
  */
 class SmoothSlopesListenerDrainTest {
     @Test
-    void processesAtMostTheProcessingBoundWhenMoreReadyWorkIsQueued() {
+    void processesAtMostTheBoundWhenMoreReadyWorkIsQueued() {
         Deque<Integer> queue = new ArrayDeque<>(List.of(1, 2, 3, 4, 5));
         List<Integer> processed = new ArrayList<>();
+        List<Integer> deferred = new ArrayList<>();
 
-        int count = SmoothSlopesListener.drain(queue, 3, 100, always -> true, processed::add);
+        int count = SmoothSlopesListener.drain(queue, 3, always -> true, processed::add, deferred::add);
 
         assertEquals(3, count);
         assertEquals(List.of(1, 2, 3), processed);
         assertEquals(List.of(4, 5), new ArrayList<>(queue), "the remainder must stay queued, not be dropped");
+        assertEquals(List.of(), deferred);
     }
 
     @Test
@@ -40,7 +53,9 @@ class SmoothSlopesListenerDrainTest {
         Deque<Integer> queue = new ArrayDeque<>(List.of(1, 2));
         List<Integer> processed = new ArrayList<>();
 
-        int count = SmoothSlopesListener.drain(queue, 16, 64, always -> true, processed::add);
+        int count = SmoothSlopesListener.drain(queue, 16, always -> true, processed::add, item -> {
+            throw new AssertionError("nothing should be deferred here");
+        });
 
         assertEquals(2, count);
         assertEquals(List.of(1, 2), processed);
@@ -52,7 +67,9 @@ class SmoothSlopesListenerDrainTest {
         Deque<Integer> queue = new ArrayDeque<>();
         List<Integer> processed = new ArrayList<>();
 
-        int count = SmoothSlopesListener.drain(queue, 16, 64, always -> true, processed::add);
+        int count = SmoothSlopesListener.drain(queue, 16, always -> true, processed::add, item -> {
+            throw new AssertionError("nothing should be deferred here");
+        });
 
         assertEquals(0, count);
         assertEquals(List.of(), processed);
@@ -60,8 +77,6 @@ class SmoothSlopesListenerDrainTest {
 
     @Test
     void repeatedBoundedCallsEventuallyDrainAQueueLargerThanTheBound() {
-        // The remainder left behind by one bounded call must itself be fully drainable across
-        // further calls -- nothing silently stuck forever.
         Deque<Integer> queue = new ArrayDeque<>();
         for (int i = 0; i < 40; i++) {
             queue.add(i);
@@ -70,8 +85,8 @@ class SmoothSlopesListenerDrainTest {
 
         int calls = 0;
         while (!queue.isEmpty()) {
-            SmoothSlopesListener.drain(queue, SmoothSlopesListener.MAX_CHUNKS_PER_TICK,
-                    SmoothSlopesListener.MAX_CHUNKS_INSPECTED_PER_TICK, always -> true, processed::add);
+            SmoothSlopesListener.drain(queue, SmoothSlopesListener.MAX_CHUNKS_PER_TICK, always -> true, processed::add,
+                    item -> { throw new AssertionError("nothing should be deferred here"); });
             calls++;
             if (calls > 100) {
                 throw new AssertionError("drain never emptied the queue");
@@ -81,48 +96,59 @@ class SmoothSlopesListenerDrainTest {
     }
 
     @Test
-    void anItemThatIsNotYetReadyIsNeitherProcessedNorDropped() {
+    void aNotReadyItemIsParkedInsteadOfProcessedOrLeftOnTheQueue() {
         Deque<Integer> queue = new ArrayDeque<>(List.of(1, 2, 3));
         Set<Integer> notReadyYet = Set.of(2);
         List<Integer> processed = new ArrayList<>();
+        List<Integer> deferred = new ArrayList<>();
 
-        int count = SmoothSlopesListener.drain(queue, 16, 64, item -> !notReadyYet.contains(item), processed::add);
+        int count = SmoothSlopesListener.drain(queue, 16, item -> !notReadyYet.contains(item), processed::add, deferred::add);
 
         assertEquals(2, count);
         assertEquals(List.of(1, 3), processed, "only the ready items were processed");
-        assertEquals(List.of(2), new ArrayList<>(queue), "the not-ready item went back on the queue, not dropped");
+        assertEquals(List.of(2), deferred, "the not-ready item was handed off to be parked, not processed");
+        assertTrue(queue.isEmpty(), "the not-ready item must leave the active queue entirely, not stay on it");
     }
 
     @Test
-    void aNotReadyItemIsRetriedOnATickWhereItBecomesReady() {
+    void aParkedPositionCostsNothingOnEveryLaterTickUntilAnActualReloadReactivatesIt() {
+        // The whole point of event-driven deferral: once something is parked, draining the
+        // (now-empty) active queue on many subsequent ticks must never re-inspect it at all --
+        // only an explicit reactivation (modelling an actual ChunkEvent.Load for that position)
+        // puts it back on the active queue for the next drain.
         Deque<Integer> queue = new ArrayDeque<>(List.of(1, 2, 3));
-        boolean[] chunkTwoLoaded = {false};
+        Set<Integer> parked = new HashSet<>();
         List<Integer> processed = new ArrayList<>();
+        List<Integer> readinessChecks = new ArrayList<>();
 
-        SmoothSlopesListener.drain(queue, 16, 64, item -> item != 2 || chunkTwoLoaded[0], processed::add);
-        assertEquals(List.of(1, 3), processed, "2 was deferred, not processed, while its chunk was unloaded");
-        assertEquals(List.of(2), new ArrayList<>(queue));
+        SmoothSlopesListener.drain(queue, 16, item -> {
+            readinessChecks.add(item);
+            return item != 2;
+        }, processed::add, parked::add);
 
-        chunkTwoLoaded[0] = true; // the chunk loads again before the next tick's drain
-        SmoothSlopesListener.drain(queue, 16, 64, item -> item != 2 || chunkTwoLoaded[0], processed::add);
-
-        assertEquals(List.of(1, 3, 2), processed, "2 was finally processed once its chunk became ready, never dropped");
+        assertEquals(List.of(1, 3), processed);
+        assertEquals(Set.of(2), parked);
         assertTrue(queue.isEmpty());
-    }
+        int checksAfterFirstTick = readinessChecks.size();
 
-    @Test
-    void inspectionIsBoundedSeparatelyFromProcessingSoAnUnreadyBacklogCannotMakeATickExpensive() {
-        // An enormous backlog that is entirely not-ready yet must not make one tick inspect all of
-        // it -- only up to maxInspected positions are even checked, the rest wait for a later tick.
-        Deque<Integer> queue = new ArrayDeque<>();
-        for (int i = 0; i < 1000; i++) {
-            queue.add(i);
+        // Many later ticks drain an empty active queue: 2 is parked, not on the queue, so it is
+        // never inspected again -- the fix for the unbounded "up to 64 hasChunk calls forever".
+        for (int tick = 0; tick < 50; tick++) {
+            SmoothSlopesListener.drain(queue, 16, item -> {
+                readinessChecks.add(item);
+                return true;
+            }, processed::add, parked::add);
         }
-        List<Integer> processed = new ArrayList<>();
+        assertEquals(checksAfterFirstTick, readinessChecks.size(), "a parked item must never be re-inspected while still parked");
 
-        int count = SmoothSlopesListener.drain(queue, 16, 64, always -> false, processed::add);
+        // An actual reload event for position 2 reactivates it onto the active queue.
+        if (parked.remove(2)) {
+            queue.add(2);
+        }
+        SmoothSlopesListener.drain(queue, 16, item -> true, processed::add, parked::add);
 
-        assertEquals(0, count);
-        assertEquals(1000, queue.size(), "every item is preserved, just not inspected past the bound");
+        assertEquals(List.of(1, 3, 2), processed, "2 was processed exactly once, only after its reactivation");
+        assertTrue(parked.isEmpty());
+        assertTrue(queue.isEmpty());
     }
 }

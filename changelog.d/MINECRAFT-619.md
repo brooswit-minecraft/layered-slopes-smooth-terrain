@@ -7,12 +7,13 @@ bump: minor
   expensive. A neighbouring column only contributes to the averaging kernel when it has a
   comparable transition nearby; otherwise the column is left alone rather than smoothed toward
   unrelated terrain.
-- Worldgen smoothing (surface and underground) now also applies in the Nether and the End, via a
-  new `smoothslopes:smoothable` biome tag that itself references the three vanilla
-  `#minecraft:is_overworld`/`is_nether`/`is_end` category tags. This covers every vanilla biome
-  plus any biome a mod (including a custom/private dimension's own datapack) adds to one of those
-  three tags, the normal modding convention for an Overworld-, Nether- or End-like dimension; a
-  custom dimension whose biomes carry none of those tags is not covered.
+- Worldgen smoothing (surface and underground) now reaches every dimension unconditionally --
+  Overworld, Nether, End, and any custom/private dimension, regardless of what its biomes are
+  tagged. This runs from a runtime `ChunkEvent.Load`/level-tick hook (`SmoothSlopesListener`)
+  rather than a datapack-driven, biome-tag-gated worldgen `Feature`: a data-driven biome modifier
+  only ever reaches a biome a datapack explicitly tags, which left a custom/private dimension
+  whose biomes carry none of the vanilla category tags unsmoothed. The actual smoothing decisions
+  (`ChunkSmoothing`, formerly `SmoothSurfaceFeature`) are unchanged; only the trigger is new.
 - End stone smooths like every other registered material, via Layered Slopes' `LAYERED_END_STONE`
   (MINECRAFT-617).
 - Structure-footprint protection, per piece (not one box for the whole structure, the same
@@ -23,3 +24,6 @@ bump: minor
 ### Changed
 - Bumped the layered-slopes dependency to v0.4.0 (MINECRAFT-617) for `LAYERED_END_STONE` and the
   gravity/support reaction every layered material now gets from `GravityLayeredBlock`.
+- `SmoothSurfaceFeature` is gone; its logic lives in `ChunkSmoothing` now, called from
+  `SmoothSlopesListener`'s runtime hook instead of a registered worldgen `Feature`. There is no
+  longer a `smoothslopes:smooth_surface` registry id at all.

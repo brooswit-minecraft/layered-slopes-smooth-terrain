@@ -12,5 +12,9 @@ bump: patch
   position is parked and costs nothing on any later tick, and is only reactivated by an actual
   chunk-load event naming that exact position again (new generation or an ordinary reload alike),
   at which point it rejoins the active queue for the next tick's bounded drain.
+- How many positions are even inspected (polled plus readiness-checked) per tick is itself bounded
+  separately from how many are actually smoothed, so a single tick whose active queue happens to
+  be entirely not-ready yet (a pregenerator's burst that already unloaded again before this tick
+  saw any of it) cannot poll and park an unbounded backlog in one tick either.
 - A level's active queue and parked set are both dropped entirely when that level unloads
   (including server shutdown), so nothing lingers referencing a level that no longer exists.

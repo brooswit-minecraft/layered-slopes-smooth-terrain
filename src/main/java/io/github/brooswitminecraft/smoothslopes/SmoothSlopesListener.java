@@ -56,6 +56,15 @@ import net.neoforged.neoforge.event.tick.LevelTickEvent;
 public final class SmoothSlopesListener {
     /** How many queued chunks {@link #onLevelTick} actually smooths per level per tick. */
     static final int MAX_CHUNKS_PER_TICK = 16;
+    /**
+     * How many queued positions {@link #onLevelTick} even inspects (an active-queue poll plus a
+     * readiness check) per level per tick, separate from {@link #MAX_CHUNKS_PER_TICK}. Without
+     * this, a single tick whose active queue is entirely not-ready (e.g. a pregenerator that just
+     * enqueued a huge burst, all of which unloaded again before this tick) would still poll and
+     * park every one of them in that one tick, since parking a not-ready item (unlike smoothing a
+     * ready one) never advances the processed count.
+     */
+    static final int MAX_CHUNKS_INSPECTED_PER_TICK = 64;
 
     private static final Map<ServerLevel, Deque<ChunkPos>> PENDING = new ConcurrentHashMap<>();
     private static final Map<ServerLevel, Set<ChunkPos>> DEFERRED = new ConcurrentHashMap<>();
@@ -88,7 +97,7 @@ public final class SmoothSlopesListener {
             return;
         }
         Set<ChunkPos> deferred = DEFERRED.computeIfAbsent(serverLevel, l -> ConcurrentHashMap.newKeySet());
-        drain(queue, MAX_CHUNKS_PER_TICK,
+        drain(queue, MAX_CHUNKS_PER_TICK, MAX_CHUNKS_INSPECTED_PER_TICK,
                 pos -> serverLevel.hasChunk(pos.x, pos.z),
                 pos -> ChunkSmoothing.smooth(serverLevel, pos),
                 deferred::add);
@@ -103,21 +112,29 @@ public final class SmoothSlopesListener {
 
     /**
      * Pure queue-draining logic, free of Minecraft types so it is unit-testable without booting.
-     * Removes up to {@code max} items from the front of {@code queue}, in order: a ready one is
-     * processed; a not-ready one is handed to {@code defer} and otherwise forgotten by this
-     * method -- it is the caller's job (here, {@link #onChunkLoad}) to ever bring it back, so an
-     * item that stays not-ready is never re-inspected by a later {@code drain} call at all, unlike
-     * simply leaving it on the queue.
+     * Removes items from the front of {@code queue}, in order, inspecting (polling plus a
+     * readiness check) at most {@code maxInspected} of them this call: a ready one is processed
+     * (at most {@code maxProcessed} of those); a not-ready one is handed to {@code defer} and
+     * otherwise forgotten by this method entirely -- it is the caller's job (here,
+     * {@link #onChunkLoad}) to ever bring it back, so an item that stays not-ready is never
+     * re-inspected by a later {@code drain} call, unlike simply leaving it on the queue.
+     * {@code maxInspected} matters separately from {@code maxProcessed} because parking a
+     * not-ready item never advances the processed count: without its own bound, a single tick
+     * whose queue is entirely not-ready (e.g. a pregenerator's burst that already unloaded again)
+     * would still poll and park every one of them in that one tick.
      *
      * @return how many items were actually processed
      */
-    static <T> int drain(Deque<T> queue, int max, Predicate<T> isReady, Consumer<T> action, Consumer<T> defer) {
+    static <T> int drain(Deque<T> queue, int maxProcessed, int maxInspected, Predicate<T> isReady, Consumer<T> action,
+            Consumer<T> defer) {
         int processed = 0;
-        while (processed < max) {
+        int inspected = 0;
+        while (processed < maxProcessed && inspected < maxInspected) {
             T item = queue.poll();
             if (item == null) {
                 break;
             }
+            inspected++;
             if (isReady.test(item)) {
                 action.accept(item);
                 processed++;

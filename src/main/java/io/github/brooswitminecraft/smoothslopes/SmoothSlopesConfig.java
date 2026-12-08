@@ -20,8 +20,9 @@ public final class SmoothSlopesConfig {
 
         ModConfigSpec.Builder builder = new ModConfigSpec.Builder();
         WORLDGEN_SMOOTHING = builder
-                .comment("Smooth newly generated overworld terrain with layered blocks (1-block steps become fractional ramps). "
-                        + "Existing chunks are never changed. At the border between old and new chunks the old side keeps its steps. "
+                .comment("Smooth newly generated terrain with layered blocks (1-block steps become fractional ramps), on the "
+                        + "surface and underground, in the Overworld, the Nether, the End, and compatible custom/private "
+                        + "dimensions. Existing chunks are never changed. At the border between old and new chunks the old side keeps its steps. "
                         + "Extracted from Dynamic Terrain (MINECRAFT-500): if this server previously had Dynamic Terrain's own "
                         + "worldgenSmoothing explicitly set to false, that choice is carried over as this key's default on first write.")
                 .define("worldgenSmoothing", migratedDefault);

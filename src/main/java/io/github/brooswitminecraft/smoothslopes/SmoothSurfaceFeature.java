@@ -1,5 +1,8 @@
 package io.github.brooswitminecraft.smoothslopes;
 
+import java.util.ArrayList;
+import java.util.List;
+
 import io.github.brooswitminecraft.layeredslopes.Anchor;
 import io.github.brooswitminecraft.layeredslopes.LayerMath;
 import io.github.brooswitminecraft.layeredslopes.LayeredBlock;
@@ -47,6 +50,17 @@ import net.minecraft.world.level.levelgen.feature.configurations.NoneFeatureConf
  * first -- unlike every other natural ground top, thin snow is not already a full cube, so a new
  * cell added above it would otherwise float. Roads and farms have no layered form at all, so they
  * are untouched for a different reason. Gated by {@code worldgenSmoothing}.
+ *
+ * <p>MINECRAFT-619: after the surface pass, each column is also scanned downward for exposed cave
+ * floors and ceilings (an overhang's underside is the exact same problem upside down -- see
+ * {@link CaveTransitionMath}) and those get the same 1-block-step smoothing. Unlike the surface's
+ * natural heightmap, a cave is not continuous between neighbouring columns, so a neighbour
+ * contributes to the averaging kernel only when it has a transition of the same kind at a
+ * comparable depth; otherwise the centre's own value stands in (a no-op contribution), which is
+ * why an isolated single-column pocket is simply left alone rather than being guessed at. The scan
+ * is capped at {@link #MAX_UNDERGROUND_DEPTH} blocks below the natural surface and
+ * {@link #MAX_UNDERGROUND_TRANSITIONS} transitions per column so a deep, cavern-riddled column
+ * cannot make a single chunk's generation arbitrarily expensive.
  */
 public class SmoothSurfaceFeature extends Feature<NoneFeatureConfiguration> {
     public SmoothSurfaceFeature(Codec<NoneFeatureConfiguration> codec) {
@@ -96,6 +110,29 @@ public class SmoothSurfaceFeature extends Feature<NoneFeatureConfiguration> {
                     }
                 }
                 changed |= smoothColumn(level, x0 + dx, z0 + dz, around);
+            }
+        }
+
+        // MINECRAFT-619: underground/overhang smoothing, below whatever the surface pass just did.
+        // Every transition is found before any of them are written (same borrow-the-natural-reading
+        // pattern as the surface pass above), so a neighbour's contribution is never read back
+        // mid-write.
+        @SuppressWarnings("unchecked")
+        List<Transition>[][] caveTransitions = new List[18][18];
+        for (int dx = -1; dx <= 16; dx++) {
+            for (int dz = -1; dz <= 16; dz++) {
+                caveTransitions[dx + 1][dz + 1] = transitions(level, x0 + dx, natural[dx + 1][dz + 1], z0 + dz);
+            }
+        }
+        List<Transition>[][] aroundTransitions = new List[3][3];
+        for (int dx = 0; dx < 16; dx++) {
+            for (int dz = 0; dz < 16; dz++) {
+                for (int a = 0; a < 3; a++) {
+                    for (int b = 0; b < 3; b++) {
+                        aroundTransitions[a][b] = caveTransitions[dx + a][dz + b];
+                    }
+                }
+                changed |= smoothUnderground(level, x0 + dx, z0 + dz, aroundTransitions);
             }
         }
         return changed;
@@ -158,7 +195,7 @@ public class SmoothSurfaceFeature extends Feature<NoneFeatureConfiguration> {
             }
             case RISE, RISE_WITH_GRASS_CONVERSION, RISE_WITH_SNOW_CONVERSION -> {
                 // The surface rises into the air above: add a layered block there.
-                set(level, top.above(), partial(layered, plan.layers()));
+                set(level, top.above(), partial(layered, plan.layers(), Anchor.FLOOR));
                 if (plan.outcome() == SmoothColumnRules.Outcome.RISE_WITH_GRASS_CONVERSION) {
                     set(level, top, Blocks.DIRT.defaultBlockState()); // a covered grass top turns to dirt
                 } else if (plan.outcome() == SmoothColumnRules.Outcome.RISE_WITH_SNOW_CONVERSION) {
@@ -167,19 +204,113 @@ public class SmoothSurfaceFeature extends Feature<NoneFeatureConfiguration> {
                     // above it needs genuinely full support, so the snow itself becomes a full layered-snow
                     // block first; leaving it as-is would float the new cell above whatever fraction of the
                     // block it filled.
-                    set(level, top, partial(layered, LayerMath.MAX_LAYERS));
+                    set(level, top, partial(layered, LayerMath.MAX_LAYERS, Anchor.FLOOR));
                 }
             }
             case DROP_TO_EMPTY -> set(level, top, Blocks.AIR.defaultBlockState()); // blocks above it are air
-            case DROP_TO_PARTIAL -> set(level, top, partial(layered, plan.layers()));
+            case DROP_TO_PARTIAL -> set(level, top, partial(layered, plan.layers(), Anchor.FLOOR));
         }
         return true;
     }
 
-    private static BlockState partial(LayeredBlock layered, int layers) {
+    /**
+     * One exposed cave floor or ceiling transition found by {@link #transitions}: {@code ceiling}
+     * is which kind it is, and {@code topSolidY} is the real Y of the solid block that forms it (for
+     * a floor, the ground itself; for a ceiling, the rock whose underside is exposed) -- exactly the
+     * block {@link #groundHeight} would stop on for a floor, generalised to also recognise a ceiling.
+     */
+    private record Transition(boolean ceiling, int topSolidY) {}
+
+    private static final int MAX_UNDERGROUND_DEPTH = 48;
+    private static final int MAX_UNDERGROUND_TRANSITIONS = 6;
+
+    /**
+     * Every cave floor/ceiling transition below the natural surface, nearest first, bounded by
+     * {@link #MAX_UNDERGROUND_DEPTH} and {@link #MAX_UNDERGROUND_TRANSITIONS} so a single column
+     * cannot make chunk generation arbitrarily expensive. Uses the same "solid enough to stop a
+     * falling player" test {@link #groundHeight} does (through leaves/logs, not through liquids or
+     * plants), so a lava lake or lake bed reads the same way a surface lake already does.
+     */
+    private static List<Transition> transitions(LevelAccessor level, int x, int naturalSurface, int z) {
+        List<Transition> out = new ArrayList<>();
+        int minY = Math.max(level.getMinBuildHeight(), naturalSurface - MAX_UNDERGROUND_DEPTH);
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos(x, naturalSurface - 1, z);
+        boolean prevSolid = true; // naturalSurface - 1 is the natural ground itself
+        for (pos.setY(naturalSurface - 2); pos.getY() >= minY && out.size() < MAX_UNDERGROUND_TRANSITIONS; pos.move(0, -1, 0)) {
+            boolean solid = isSolidGround(level.getBlockState(pos));
+            if (solid != prevSolid) {
+                out.add(solid
+                        ? new Transition(false, pos.getY()) // air above, newly solid below: a floor
+                        : new Transition(true, pos.getY() + 1)); // solid above, newly air below: a ceiling
+            }
+            prevSolid = solid;
+        }
+        return out;
+    }
+
+    private static boolean isSolidGround(BlockState state) {
+        return !state.isAir() && state.blocksMotion() && !state.is(BlockTags.LEAVES) && !state.is(BlockTags.LOGS);
+    }
+
+    /**
+     * Smooths every underground transition the centre column has, averaging each against the
+     * neighbouring columns' transition of the same kind at a comparable depth (see
+     * {@link CaveTransitionMath}). {@code transitionsAround[a][b]} is column {@code (x+a-1, z+b-1)}'s
+     * own transition list, precomputed once per chunk by the caller.
+     */
+    private static boolean smoothUnderground(LevelAccessor level, int x, int z, List<Transition>[][] transitionsAround) {
+        List<Transition> own = transitionsAround[1][1];
+        boolean changed = false;
+        for (int i = 0; i < own.size(); i++) {
+            changed |= smoothTransition(level, x, z, transitionsAround, i, own.get(i));
+        }
+        return changed;
+    }
+
+    private static boolean smoothTransition(LevelAccessor level, int x, int z, List<Transition>[][] transitionsAround,
+            int index, Transition center) {
+        boolean ceiling = center.ceiling();
+        int centerOriented = CaveTransitionMath.orient(center.topSolidY(), ceiling) + 1;
+        int[][] around = new int[3][3];
+        for (int a = 0; a < 3; a++) {
+            for (int b = 0; b < 3; b++) {
+                List<Transition> neighbor = transitionsAround[a][b];
+                Integer neighborOriented = null;
+                if (index < neighbor.size() && neighbor.get(index).ceiling() == ceiling) {
+                    neighborOriented = CaveTransitionMath.orient(neighbor.get(index).topSolidY(), ceiling) + 1;
+                }
+                around[a][b] = CaveTransitionMath.neighborOrDefault(neighborOriented, centerOriented);
+            }
+        }
+
+        BlockPos top = new BlockPos(x, center.topSolidY(), z);
+        BlockState topState = level.getBlockState(top);
+        LayeredBlock layered = SmoothMaterials.layeredFor(topState.getBlock());
+        SmoothColumnRules.TopKind kind = layered == null ? SmoothColumnRules.TopKind.NONE : SmoothColumnRules.TopKind.PLAIN;
+        BlockPos openSide = new BlockPos(x, CaveTransitionMath.orient(centerOriented, ceiling), z);
+        BlockPos supportSide = new BlockPos(x, CaveTransitionMath.orient(centerOriented - 2, ceiling), z);
+        boolean coverIsAir = level.getBlockState(openSide).isAir();
+        boolean supported = level.getBlockState(supportSide).canOcclude();
+        SurfaceSmoother.Cell cell = SurfaceSmoother.cellOf(SurfaceSmoother.target(around));
+        SmoothColumnRules.Plan plan = SmoothColumnRules.plan(kind, coverIsAir, supported, centerOriented, cell);
+        Anchor anchor = ceiling ? Anchor.CEILING : Anchor.FLOOR;
+
+        switch (plan.outcome()) {
+            case BLOCKED, UNCHANGED -> {
+                return false;
+            }
+            case RISE, RISE_WITH_GRASS_CONVERSION, RISE_WITH_SNOW_CONVERSION ->
+                    set(level, openSide, partial(layered, plan.layers(), anchor));
+            case DROP_TO_EMPTY -> set(level, top, Blocks.AIR.defaultBlockState());
+            case DROP_TO_PARTIAL -> set(level, top, partial(layered, plan.layers(), anchor));
+        }
+        return true;
+    }
+
+    private static BlockState partial(LayeredBlock layered, int layers, Anchor anchor) {
         return layered.defaultBlockState()
                 .setValue(LayeredBlock.LAYERS, Math.max(LayerMath.MIN_LAYERS, layers))
-                .setValue(LayeredBlock.ANCHOR, Anchor.FLOOR);
+                .setValue(LayeredBlock.ANCHOR, anchor);
     }
 
     private static void set(LevelAccessor level, BlockPos pos, BlockState state) {

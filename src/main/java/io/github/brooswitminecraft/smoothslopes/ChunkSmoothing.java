@@ -442,7 +442,22 @@ public final class ChunkSmoothing {
                 .setValue(LayeredBlock.ANCHOR, anchor);
     }
 
+    /**
+     * MINECRAFT-619 live crash (ServerHangWatchdog, confirmed via the hosted paired-acceptance
+     * job's uploaded server log): {@code Level.markAndNotifyBlock} runs its neighbour-shape-update
+     * pass ({@code updateNeighbourShapes}/{@code updateIndirectNeighbourShapes}) unless {@code
+     * UPDATE_KNOWN_SHAPE} is set, regardless of whether {@code UPDATE_NEIGHBORS} is -- {@code
+     * UPDATE_CLIENTS} alone (this call's flag under the old worldgen-{@code Feature} design,
+     * unchanged until now) does not suppress it. That pass calls {@code getBlockState} on every
+     * face neighbour, including across a chunk boundary; inside a {@code WorldGenRegion} (the old
+     * design) that was always already-cached and instant, but against a real {@code ServerLevel}
+     * (this design) an unloaded neighbour's {@code getChunk} blocks the main thread waiting for it
+     * to load -- while already running ON the main thread, inside this very tick. Confirmed live:
+     * a 60-second {@code ServerHangWatchdog} crash with this exact call on the stack. {@code
+     * UPDATE_NEIGHBORS} (redstone/observer {@code neighborChanged} notification) was never set by
+     * this call either, before or after; only the shape-update pass needed suppressing.
+     */
     private static void set(LevelAccessor level, BlockPos pos, BlockState state) {
-        level.setBlock(pos, state, Block.UPDATE_CLIENTS);
+        level.setBlock(pos, state, Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
     }
 }

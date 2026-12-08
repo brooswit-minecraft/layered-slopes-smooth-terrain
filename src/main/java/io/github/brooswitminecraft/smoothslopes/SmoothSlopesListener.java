@@ -4,6 +4,7 @@ import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
@@ -27,8 +28,19 @@ import net.neoforged.neoforge.event.tick.LevelTickEvent;
  * {@link LevelTickEvent.Post}, by which point it is ordinary, fully-loaded level state -- as safe
  * to read and write as any other gameplay block edit, and with every neighbouring chunk this
  * mod's 1-block halo reads already generated too.
+ *
+ * <p>MINECRAFT-619 live finding: draining the entire queue in one tick re-creates exactly the
+ * unbounded-tick/watchdog risk the ticket's own "prevent expensive repeat scanning" requirement
+ * warns against -- pregeneration or fast exploration can enqueue arbitrarily many chunks between
+ * two ticks. {@link #drain} bounds how many are processed per tick to
+ * {@link #MAX_CHUNKS_PER_TICK}; the remainder simply stays queued and is picked up on a later
+ * tick (each queued position is smoothed exactly once, just not necessarily on the very next
+ * tick after it loads).
  */
 public final class SmoothSlopesListener {
+    /** How many queued chunks {@link #onLevelTick} processes per level per tick. */
+    static final int MAX_CHUNKS_PER_TICK = 16;
+
     private static final Map<ServerLevel, Deque<ChunkPos>> PENDING = new ConcurrentHashMap<>();
 
     private SmoothSlopesListener() {}
@@ -51,9 +63,26 @@ public final class SmoothSlopesListener {
         if (queue == null) {
             return;
         }
-        ChunkPos pos;
-        while ((pos = queue.poll()) != null) {
-            ChunkSmoothing.smooth(serverLevel, pos);
+        drain(queue, MAX_CHUNKS_PER_TICK, pos -> ChunkSmoothing.smooth(serverLevel, pos));
+    }
+
+    /**
+     * Pure queue-draining logic, free of Minecraft types so it is unit-testable without booting:
+     * removes and processes at most {@code max} items from the front of {@code queue}, leaving
+     * any remainder in place for a later call.
+     *
+     * @return how many items were actually processed (at most {@code max}, fewer if the queue ran out)
+     */
+    static <T> int drain(Deque<T> queue, int max, Consumer<T> action) {
+        int processed = 0;
+        while (processed < max) {
+            T item = queue.poll();
+            if (item == null) {
+                break;
+            }
+            action.accept(item);
+            processed++;
         }
+        return processed;
     }
 }

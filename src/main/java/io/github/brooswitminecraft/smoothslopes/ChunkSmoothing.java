@@ -136,12 +136,11 @@ public final class ChunkSmoothing {
         final List<Transition>[][] halo = new List[HALO_SIZE][HALO_SIZE];
 
         // Halo-scan cursor (phase A): haloColumn in [0, HALO_COLUMNS]; haloColumn == HALO_COLUMNS means phase A is done.
+        // haloScan is null exactly when haloColumn's own scan has not started yet; haloColumnIsBorder
+        // says whether it needs a stillLoaded recheck every step (see HaloColumnScan's own class doc).
         int haloColumn;
-        boolean haloColumnStarted;
-        int haloY;
-        int haloMinY;
-        boolean haloPrevSolid;
-        List<Transition> haloAccumulator;
+        HaloColumnScan.State haloScan;
+        boolean haloColumnIsBorder;
 
         // Interior-smoothing cursor (phase B, only advances once phase A is fully done): interiorColumn
         // in [0, CHUNK_COLUMNS]; transitionIndex is this column's own next transition to smooth.
@@ -274,55 +273,49 @@ public final class ChunkSmoothing {
     }
 
     /**
-     * One halo-scan step, at Y granularity. {@code haloColumn} is {@code hx * HALO_SIZE + hz}, with
-     * {@code hx}/{@code hz} the same {@code dx + 1}/{@code dz + 1} offset-by-one indexing
-     * {@link #startChunk}'s own {@code natural} array uses. A column not yet started either skips
-     * immediately (a border column whose neighbour chunk isn't loaded -- {@code hasChunk}-gated
-     * exactly like the surface pass's border reads, for the same unbounded-neighbour-load reason;
-     * an unloaded neighbour contributes no transitions at all, {@link CaveTransitionMath}'s own
-     * {@code neighborOrDefault} already treats a missing transition as a no-op) or has its scan
-     * state initialised, both counting as this step; a column already in progress examines exactly
-     * one more Y via {@link UndergroundTransitionScan#step}; a column whose Y has passed its own
-     * {@code minY} is finalised into {@link UndergroundProgress#halo} and the cursor moves on.
+     * One halo-scan step, at Y granularity, driving {@link HaloColumnScan} with Minecraft reads.
+     * {@code haloColumn} is {@code hx * HALO_SIZE + hz}, with {@code hx}/{@code hz} the same
+     * {@code dx + 1}/{@code dz + 1} offset-by-one indexing {@link #startChunk}'s own
+     * {@code natural} array uses. A column not yet started either skips immediately (a border
+     * column whose neighbour chunk isn't loaded right now -- an unloaded neighbour contributes no
+     * transitions at all, {@link CaveTransitionMath}'s own {@code neighborOrDefault} already treats
+     * a missing transition as a no-op) or has its scan state initialised, both counting as this
+     * step. A column already in progress gets {@code stillLoaded} re-checked (border columns only
+     * -- an interior column is always part of the chunk being smoothed, so it's trivially always
+     * loaded) BEFORE {@link HaloColumnScan#step} ever touches a block, every single step, not just
+     * when the scan started -- the neighbour may have unloaded on an earlier tick since.
      */
     private static void stepHaloColumn(ServerLevel level, ChunkPos pos, UndergroundProgress progress) {
         int hx = progress.haloColumn / HALO_SIZE;
         int hz = progress.haloColumn % HALO_SIZE;
-        if (!progress.haloColumnStarted) {
-            int dx = hx - 1;
-            int dz = hz - 1;
+        int dx = hx - 1;
+        int dz = hz - 1;
+        int x = pos.getMinBlockX() + dx;
+        int z = pos.getMinBlockZ() + dz;
+
+        if (progress.haloScan == null) {
             boolean interior = dx >= 0 && dx <= 15 && dz >= 0 && dz <= 15;
-            int x = pos.getMinBlockX() + dx;
-            int z = pos.getMinBlockZ() + dz;
             if (!interior && !level.hasChunk(x >> 4, z >> 4)) {
                 progress.halo[hx][hz] = List.of();
                 progress.haloColumn++;
                 return;
             }
-            progress.haloColumnStarted = true;
-            progress.haloY = progress.natural[hx][hz] - 2;
-            progress.haloMinY = level.getMinBuildHeight();
-            progress.haloPrevSolid = true; // haloY + 1 is the natural ground itself
-            progress.haloAccumulator = new ArrayList<>();
+            progress.haloColumnIsBorder = !interior;
+            progress.haloScan = HaloColumnScan.start(progress.natural[hx][hz] - 2, level.getMinBuildHeight());
             return;
         }
-        if (progress.haloY < progress.haloMinY) {
-            progress.halo[hx][hz] = progress.haloAccumulator;
-            progress.haloColumnStarted = false;
-            progress.haloColumn++;
-            return;
-        }
-        int x = pos.getMinBlockX() + (hx - 1);
-        int z = pos.getMinBlockZ() + (hz - 1);
-        int y = progress.haloY;
-        BlockPos.MutableBlockPos probe = new BlockPos.MutableBlockPos(x, y, z);
-        UndergroundTransitionScan.StepResult result = UndergroundTransitionScan.step(y, progress.haloPrevSolid,
+
+        boolean stillLoaded = !progress.haloColumnIsBorder || level.hasChunk(x >> 4, z >> 4);
+        BlockPos.MutableBlockPos probe = new BlockPos.MutableBlockPos(x, progress.haloScan.y(), z);
+        HaloColumnScan.StepOutcome outcome = HaloColumnScan.step(progress.haloScan, stillLoaded,
                 yy -> isSolidGround(level.getBlockState(probe.setY(yy))));
-        if (result.transition() != null) {
-            progress.haloAccumulator.add(result.transition());
+        if (outcome.finished() != null) {
+            progress.halo[hx][hz] = outcome.finished();
+            progress.haloScan = null;
+            progress.haloColumn++;
+        } else {
+            progress.haloScan = outcome.next();
         }
-        progress.haloPrevSolid = result.solid();
-        progress.haloY--;
     }
 
     /**

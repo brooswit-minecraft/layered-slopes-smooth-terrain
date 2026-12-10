@@ -12,3 +12,7 @@ bump: minor
   transition-dense chunk can no longer make one tick's processing arbitrarily long. A chunk whose
   underground pass isn't finished resumes on a genuinely later tick (reusing the existing
   chunk-load queue), never repeatedly within the one tick that started it.
+- Fixed: a border halo column's neighbour chunk readiness is now re-checked on every resumed Y
+  slice (not just when that column's scan started), so a neighbour that unloads between slices is
+  never read into -- it is abandoned (contributing no transitions) instead of forcing a synchronous
+  chunk load.

@@ -97,9 +97,17 @@ public final class SmoothSlopesListener {
             return;
         }
         Set<ChunkPos> deferred = DEFERRED.computeIfAbsent(serverLevel, l -> ConcurrentHashMap.newKeySet());
+        // MINECRAFT-630: ChunkSmoothing.smooth is itself now budgeted and resumable -- a chunk whose
+        // underground pass isn't finished yet returns false and goes straight back onto this same
+        // active queue (not DEFERRED, which is only for a chunk that unloaded) so a later poll in this
+        // tick, or the next tick, continues it. See ChunkSmoothing's own class doc.
         drain(queue, MAX_CHUNKS_PER_TICK, MAX_CHUNKS_INSPECTED_PER_TICK,
                 pos -> serverLevel.hasChunk(pos.x, pos.z),
-                pos -> ChunkSmoothing.smooth(serverLevel, pos),
+                pos -> {
+                    if (!ChunkSmoothing.smooth(serverLevel, pos)) {
+                        queue.add(pos);
+                    }
+                },
                 deferred::add);
     }
 
@@ -107,6 +115,7 @@ public final class SmoothSlopesListener {
         if (event.getLevel() instanceof ServerLevel serverLevel) {
             PENDING.remove(serverLevel);
             DEFERRED.remove(serverLevel);
+            ChunkSmoothing.forgetLevel(serverLevel);
         }
     }
 

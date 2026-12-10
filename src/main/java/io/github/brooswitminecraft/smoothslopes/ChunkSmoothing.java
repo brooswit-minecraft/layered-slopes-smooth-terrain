@@ -136,11 +136,38 @@ public final class ChunkSmoothing {
      * {@link #CHUNK_COLUMNS}, so without its own, smaller cap the surface pass's block WRITES
      * (the expensive path the live JFR evidence sampled, coinstalled with Sable) would still all
      * land in a single call -- a shared budget that merely doesn't exceed a phase's own total
-     * isn't actually bounding that phase. This caps surface writes well below a whole chunk's
-     * worth per call, so even one chunk's surface pass is guaranteed to span multiple ticks; see
-     * {@link SurfaceWriteBudget}.
+     * isn't actually bounding that phase.
+     *
+     * <p>MINECRAFT-630 review (follow-up): a PER-CHUNK cap alone still allows an aggregate
+     * {@code MAX_CHUNKS_PER_TICK} x this many writes in one tick ({@link
+     * SmoothSlopesListener#onLevelTick} can drain that many ready chunks in a single call) --
+     * exactly the same 256-writes-per-tick exposure, just spread across chunks instead of within
+     * one. This is now a genuinely SHARED, per-level, per-TICK budget: {@link #beginTick} resets
+     * {@link #SURFACE_WRITES_REMAINING_THIS_TICK} to this value once per tick, and every chunk's
+     * own surface-phase cap in {@link #continueChunk} is the REMAINING share of that same counter
+     * -- so no matter how many chunks are active, the whole tick's worth of Sable-hooked surface
+     * writes, across every one of them combined, never exceeds this. See {@link SurfaceWriteBudget}
+     * for the pure per-call cap this feeds.
      */
-    private static final int SURFACE_STEP_BUDGET = 16;
+    private static final int TICK_SURFACE_WRITE_BUDGET = 16;
+
+    /**
+     * This level's remaining surface-write allotment for the CURRENT tick, shared across every
+     * chunk's own {@link #continueChunk} call within it; reset by {@link #beginTick}. A single
+     * {@code int[1]} (not a plain boxed counter) so multiple chunks drained in the same tick
+     * mutate the very same shared value instead of each reading/writing an independent copy.
+     */
+    private static final Map<ServerLevel, int[]> SURFACE_WRITES_REMAINING_THIS_TICK = new ConcurrentHashMap<>();
+
+    /**
+     * Resets this level's shared surface-write budget for a new tick. {@link
+     * SmoothSlopesListener#onLevelTick} calls this once per level per tick, before draining any
+     * chunks -- so every chunk drained in that same tick shares one counter, never each getting
+     * their own independent {@link #TICK_SURFACE_WRITE_BUDGET}.
+     */
+    static void beginTick(ServerLevel level) {
+        SURFACE_WRITES_REMAINING_THIS_TICK.put(level, new int[] {TICK_SURFACE_WRITE_BUDGET});
+    }
 
     /** Per-level, per-chunk smoothing progress, surviving across multiple {@link #smooth} calls. */
     private static final Map<ServerLevel, Map<ChunkPos, ChunkProgress>> CHUNK_PROGRESS = new ConcurrentHashMap<>();
@@ -194,6 +221,7 @@ public final class ChunkSmoothing {
     /** Clears a level's in-progress smoothing work, e.g. on level unload. */
     static void forgetLevel(ServerLevel level) {
         CHUNK_PROGRESS.remove(level);
+        SURFACE_WRITES_REMAINING_THIS_TICK.remove(level);
     }
 
     /** @return whether this chunk's smoothing is now fully done; {@code false} means the caller must call back in later. */
@@ -280,18 +308,21 @@ public final class ChunkSmoothing {
      * completely before the interior pass (phase B) starts -- so every halo entry an interior
      * column's 3x3 window needs is guaranteed already cached, and the surface pass's own target
      * heights never see a half-smoothed neighbour. The surface phase additionally stops itself at
-     * {@link SurfaceWriteBudget#capThisCall}, its own smaller per-call cap, rather than running
-     * all the way to {@code CHUNK_STEP_BUDGET} the way phase A/B's naturally-small per-step cost
-     * already does -- see {@link #SURFACE_STEP_BUDGET}'s own doc for why that's required here.
+     * {@link SurfaceWriteBudget#capThisCall}, capped by THIS LEVEL's shared, per-tick remaining
+     * surface-write allotment ({@link #SURFACE_WRITES_REMAINING_THIS_TICK}) -- not a per-chunk
+     * cap -- so the combined surface-write cost of every chunk drained in the same tick, not just
+     * any one of them alone, stays bounded; see {@link #TICK_SURFACE_WRITE_BUDGET}'s own doc.
      */
     private static void continueChunk(ServerLevel level, ChunkPos pos, ChunkProgress progress) {
-        int surfaceCallLimit = SurfaceWriteBudget.capThisCall(progress.surfaceColumn, CHUNK_COLUMNS, SURFACE_STEP_BUDGET);
+        int[] tickRemaining = SURFACE_WRITES_REMAINING_THIS_TICK.computeIfAbsent(level, l -> new int[] {TICK_SURFACE_WRITE_BUDGET});
+        int surfaceCallLimit = SurfaceWriteBudget.capThisCall(progress.surfaceColumn, CHUNK_COLUMNS, tickRemaining[0]);
         for (int step = 0; step < CHUNK_STEP_BUDGET && !progress.done(); step++) {
             if (!progress.surfaceDone()) {
                 if (progress.surfaceColumn >= surfaceCallLimit) {
-                    break; // this call's surface-write allotment is used up; resume on a later tick
+                    break; // this tick's shared surface-write allotment is used up; resume on a later tick
                 }
                 stepSurfaceColumn(level, pos, progress);
+                tickRemaining[0]--;
             } else if (!progress.haloDone()) {
                 stepHaloColumn(level, pos, progress);
             } else {

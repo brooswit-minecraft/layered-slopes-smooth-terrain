@@ -10,14 +10,16 @@ import org.junit.jupiter.api.Test;
 
 /**
  * MINECRAFT-630 Zippy acceptance: {@code CHUNK_STEP_BUDGET} (256) happened to equal the surface
- * pass's own 256-column total, so without {@link SurfaceWriteBudget}'s own smaller per-call cap,
- * an entire chunk's worth of expensive block writes (observed: each one costly with Sable
- * coinstalled, which hooks every block change) still landed in a single call. These tests drive
- * {@link ChunkSmoothing}'s actual production-path cap (one chunk's 256 surface columns, a 16-per-
- * call budget -- the exact constants {@code ChunkSmoothing} uses) through {@link
- * SurfaceWriteBudget#capThisCall} and prove it yields (never allows more than 16 writes per call)
- * and still eventually finishes (repeated calls write all 256 exactly once, in order, across more
- * than one call -- i.e. spanning more than one tick, never dropping any).
+ * pass's own 256-column total, so without {@link SurfaceWriteBudget}'s own smaller cap, an entire
+ * chunk's worth of expensive block writes (observed: each one costly with Sable coinstalled,
+ * which hooks every block change) still landed in a single call. These tests exercise the single-
+ * chunk case of {@code ChunkSmoothing}'s actual production cap (256 surface columns, a 16-write
+ * budget -- the exact constants it uses, now shared per LEVEL per TICK rather than per chunk; see
+ * {@link TickSurfaceWriteBudgetTest} for the multi-chunk aggregate case {@code
+ * TICK_SURFACE_WRITE_BUDGET} exists for) through {@link SurfaceWriteBudget#capThisCall}, proving
+ * it yields (never allows more than 16 writes per call) and still eventually finishes (repeated
+ * calls write all 256 exactly once, in order, across more than one call -- i.e. spanning more than
+ * one tick, never dropping any).
  */
 class SurfaceWriteBudgetTest {
     private static final int CHUNK_COLUMNS = 256;

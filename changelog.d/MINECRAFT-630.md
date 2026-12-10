@@ -23,3 +23,7 @@ bump: minor
 - Fixed: the surface pass now additionally caps itself at 16 columns per call (well below its own
   256-column total), since the shared per-chunk step budget happened to equal that total and so
   did not, on its own, actually spread a single chunk's surface writes across more than one tick.
+- Fixed: that 16-column surface-write cap is now a single budget SHARED across every chunk drained
+  in the same tick (reset once per level per tick), not a separate allotment per chunk -- a per-
+  chunk-only cap still let up to 16 ready chunks each spend their own full share in one tick (256
+  aggregate writes), the same exposure just spread across chunks instead of within one.

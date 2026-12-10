@@ -100,6 +100,12 @@ public final class SmoothSlopesListener {
             return;
         }
         Set<ChunkPos> deferred = DEFERRED.computeIfAbsent(serverLevel, l -> ConcurrentHashMap.newKeySet());
+        // MINECRAFT-630 review: resets this level's shared surface-write budget ONCE per tick,
+        // before draining -- every chunk drained below shares that one allotment, so the
+        // aggregate cost of however many of them are ready this tick (up to MAX_CHUNKS_PER_TICK)
+        // stays bounded, not just any one chunk's own share of it. See ChunkSmoothing.beginTick's
+        // own doc.
+        ChunkSmoothing.beginTick(serverLevel);
         // MINECRAFT-630: ChunkSmoothing.smooth is itself now budgeted and resumable -- a chunk whose
         // underground pass isn't finished yet returns false and must wait for a genuinely LATER tick
         // to continue (not DEFERRED, which is only for a chunk that unloaded; see

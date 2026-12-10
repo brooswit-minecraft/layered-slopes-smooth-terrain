@@ -27,3 +27,8 @@ bump: minor
   in the same tick (reset once per level per tick), not a separate allotment per chunk -- a per-
   chunk-only cap still let up to 16 ready chunks each spend their own full share in one tick (256
   aggregate writes), the same exposure just spread across chunks instead of within one.
+- Fixed: the shared surface-write budget now charges the real number of block writes a column
+  needs (0, 1, or 2), not one flat unit per column -- a rising grass/snow column writes twice (the
+  new layered cell, then the dirt/snow conversion underneath), so the promised 16-write cap was
+  not an actual limit on real writes. A column whose own whole operation doesn't fit what remains
+  this tick is deferred entirely intact (nothing written, cursor unchanged), never half-applied.

@@ -103,15 +103,16 @@ import net.minecraft.world.level.levelgen.structure.StructureStart;
  *
  * <p>MINECRAFT-630 Zippy acceptance (Sable coinstalled): the surface pass was left eager/unbudgeted
  * on the assumption that 256 heightmap-seeded READS were cheap -- but its block WRITES ({@link
- * #smoothColumn}'s own {@link #set}) are not free when a coinstalled physics mod like Sable hooks
- * every block change: live JFR evidence showed {@code SmoothSlopesListener.drain ->
+ * #stepSurfaceColumn}'s own {@link #set}) are not free when a coinstalled physics mod like Sable
+ * hooks every block change: live JFR evidence showed {@code SmoothSlopesListener.drain ->
  * ChunkSmoothing.startChunk -> smoothColumn -> set -> Sable handleBlockChange ->
- * VoxelNeighborhoodState -> ServerChunkCache.getChunk} on the sampled server stack, with tick time
+ * VoxelNeighborhoodState -> ServerChunkCache.getChunk} on the sampled server stack (naming the
+ * then-current method; its decision logic is {@link #stepSurfaceColumn} now), with tick time
  * during fresh-terrain generation far above a warmed, stationary control. The surface pass is now
  * budgeted exactly like the halo/interior passes, as the SAME chunk's phase 0 (one column's {@link
- * #smoothColumn} call per step, via {@link #stepSurfaceColumn}) -- so Sable's own per-write
- * neighbourhood cost is contained by the same per-tick budget as everything else, instead of all
- * 256 of a chunk's writes landing in one unbudgeted call.
+ * #stepSurfaceColumn} call per step) -- so Sable's own per-write neighbourhood cost is contained
+ * by the same per-tick budget as everything else, instead of all 256 of a chunk's writes landing
+ * in one unbudgeted call.
  */
 public final class ChunkSmoothing {
     private ChunkSmoothing() {}
@@ -143,30 +144,37 @@ public final class ChunkSmoothing {
      * SmoothSlopesListener#onLevelTick} can drain that many ready chunks in a single call) --
      * exactly the same 256-writes-per-tick exposure, just spread across chunks instead of within
      * one. This is now a genuinely SHARED, per-level, per-TICK budget: {@link #beginTick} resets
-     * {@link #SURFACE_WRITES_REMAINING_THIS_TICK} to this value once per tick, and every chunk's
-     * own surface-phase cap in {@link #continueChunk} is the REMAINING share of that same counter
+     * each level's {@link TickWriteBudget} to this value once per tick, and every chunk drained
+     * that tick charges the SAME instance for its own real write cost (see {@link #stepSurfaceColumn})
      * -- so no matter how many chunks are active, the whole tick's worth of Sable-hooked surface
-     * writes, across every one of them combined, never exceeds this. See {@link SurfaceWriteBudget}
-     * for the pure per-call cap this feeds.
+     * writes, across every one of them combined, never exceeds this.
+     *
+     * <p>MINECRAFT-630 review (correction): this charges the REAL number of {@code set} calls a
+     * column needs, not one unit per column -- a rising grass/snow column
+     * ({@code RISE_WITH_GRASS_CONVERSION}/{@code RISE_WITH_SNOW_CONVERSION}) needs two. {@link
+     * #stepSurfaceColumn} computes a column's whole plan and its real cost BEFORE writing anything,
+     * and defers the ENTIRE column -- untouched, cursor unchanged -- if what remains this tick
+     * can't cover that whole cost, rather than ever writing only half of a two-write column.
      */
     private static final int TICK_SURFACE_WRITE_BUDGET = 16;
 
     /**
      * This level's remaining surface-write allotment for the CURRENT tick, shared across every
-     * chunk's own {@link #continueChunk} call within it; reset by {@link #beginTick}. A single
-     * {@code int[1]} (not a plain boxed counter) so multiple chunks drained in the same tick
-     * mutate the very same shared value instead of each reading/writing an independent copy.
+     * chunk's own {@link #continueChunk} call within it; reset by {@link #beginTick}. The actual
+     * mutable instance every chunk drained this tick charges -- see {@link TickWriteBudget}'s own
+     * doc for why it is its own stateful class rather than a bare counter.
      */
-    private static final Map<ServerLevel, int[]> SURFACE_WRITES_REMAINING_THIS_TICK = new ConcurrentHashMap<>();
+    private static final Map<ServerLevel, TickWriteBudget> SURFACE_WRITE_BUDGET_THIS_TICK = new ConcurrentHashMap<>();
 
     /**
      * Resets this level's shared surface-write budget for a new tick. {@link
      * SmoothSlopesListener#onLevelTick} calls this once per level per tick, before draining any
-     * chunks -- so every chunk drained in that same tick shares one counter, never each getting
-     * their own independent {@link #TICK_SURFACE_WRITE_BUDGET}.
+     * chunks -- so every chunk drained in that same tick shares one {@link TickWriteBudget}, never
+     * each getting their own independent {@link #TICK_SURFACE_WRITE_BUDGET}.
      */
     static void beginTick(ServerLevel level) {
-        SURFACE_WRITES_REMAINING_THIS_TICK.put(level, new int[] {TICK_SURFACE_WRITE_BUDGET});
+        SURFACE_WRITE_BUDGET_THIS_TICK.computeIfAbsent(level, l -> new TickWriteBudget(TICK_SURFACE_WRITE_BUDGET))
+                .reset(TICK_SURFACE_WRITE_BUDGET);
     }
 
     /** Per-level, per-chunk smoothing progress, surviving across multiple {@link #smooth} calls. */
@@ -221,7 +229,7 @@ public final class ChunkSmoothing {
     /** Clears a level's in-progress smoothing work, e.g. on level unload. */
     static void forgetLevel(ServerLevel level) {
         CHUNK_PROGRESS.remove(level);
-        SURFACE_WRITES_REMAINING_THIS_TICK.remove(level);
+        SURFACE_WRITE_BUDGET_THIS_TICK.remove(level);
     }
 
     /** @return whether this chunk's smoothing is now fully done; {@code false} means the caller must call back in later. */
@@ -307,22 +315,20 @@ public final class ChunkSmoothing {
      * always finishes completely before the halo scan (phase A) starts, which always finishes
      * completely before the interior pass (phase B) starts -- so every halo entry an interior
      * column's 3x3 window needs is guaranteed already cached, and the surface pass's own target
-     * heights never see a half-smoothed neighbour. The surface phase additionally stops itself at
-     * {@link SurfaceWriteBudget#capThisCall}, capped by THIS LEVEL's shared, per-tick remaining
-     * surface-write allotment ({@link #SURFACE_WRITES_REMAINING_THIS_TICK}) -- not a per-chunk
-     * cap -- so the combined surface-write cost of every chunk drained in the same tick, not just
-     * any one of them alone, stays bounded; see {@link #TICK_SURFACE_WRITE_BUDGET}'s own doc.
+     * heights never see a half-smoothed neighbour. The surface phase stops ENTIRELY (breaks out of
+     * this call) the moment a column's own whole write cost doesn't fit this tick's shared,
+     * remaining surface-write allotment ({@link #SURFACE_WRITE_BUDGET_THIS_TICK}) -- not a
+     * per-chunk cap -- so the combined surface-write cost of every chunk drained in the same tick,
+     * not just any one of them alone, stays bounded; see {@link #TICK_SURFACE_WRITE_BUDGET}'s own
+     * doc.
      */
     private static void continueChunk(ServerLevel level, ChunkPos pos, ChunkProgress progress) {
-        int[] tickRemaining = SURFACE_WRITES_REMAINING_THIS_TICK.computeIfAbsent(level, l -> new int[] {TICK_SURFACE_WRITE_BUDGET});
-        int surfaceCallLimit = SurfaceWriteBudget.capThisCall(progress.surfaceColumn, CHUNK_COLUMNS, tickRemaining[0]);
+        TickWriteBudget tickBudget = SURFACE_WRITE_BUDGET_THIS_TICK.computeIfAbsent(level, l -> new TickWriteBudget(TICK_SURFACE_WRITE_BUDGET));
         for (int step = 0; step < CHUNK_STEP_BUDGET && !progress.done(); step++) {
             if (!progress.surfaceDone()) {
-                if (progress.surfaceColumn >= surfaceCallLimit) {
-                    break; // this tick's shared surface-write allotment is used up; resume on a later tick
+                if (!stepSurfaceColumn(level, pos, progress, tickBudget)) {
+                    break; // this column's own whole write cost doesn't fit what remains this tick; resume later, column untouched
                 }
-                stepSurfaceColumn(level, pos, progress);
-                tickRemaining[0]--;
             } else if (!progress.haloDone()) {
                 stepHaloColumn(level, pos, progress);
             } else {
@@ -331,18 +337,95 @@ public final class ChunkSmoothing {
         }
     }
 
-    /** One surface-pass step: smooths this chunk's own column {@code (x0 + dx, z0 + dz)} against its 3x3 natural-height window. */
-    private static void stepSurfaceColumn(ServerLevel level, ChunkPos pos, ChunkProgress progress) {
+    /**
+     * One surface-pass step: decides this chunk's own column {@code (x0 + dx, z0 + dz)}'s plan
+     * against its 3x3 natural-height window, WITHOUT writing anything yet, then either applies it
+     * and advances (if its whole real write cost -- {@link #surfaceWriteCost}, 0, 1, or 2 -- fits
+     * what {@code tickBudget} has left) or defers the entire column intact (no partial write,
+     * cursor unchanged, so it is retried in full on a later call once more budget exists).
+     *
+     * @return whether this column was actually processed (written and advanced, or a free
+     *         zero-cost outcome); {@code false} means deferred, and the caller must stop this
+     *         call's surface phase entirely rather than skip ahead to a different column
+     */
+    private static boolean stepSurfaceColumn(ServerLevel level, ChunkPos pos, ChunkProgress progress, TickWriteBudget tickBudget) {
         int dx = progress.surfaceColumn / 16;
         int dz = progress.surfaceColumn % 16;
+        int x = pos.getMinBlockX() + dx;
+        int z = pos.getMinBlockZ() + dz;
+        if (StructureBounds.containsAny(progress.structures, x, z)) {
+            progress.surfaceColumn++; // inside a structure's footprint: no writes possible, free to advance regardless of budget
+            return true;
+        }
         int[][] around = new int[3][3];
         for (int a = 0; a < 3; a++) {
             for (int b = 0; b < 3; b++) {
                 around[a][b] = progress.natural[dx + a][dz + b];
             }
         }
-        smoothColumn(level, pos.getMinBlockX() + dx, pos.getMinBlockZ() + dz, around, progress.structures);
+        int surface = around[1][1]; // top of the highest solid block
+        BlockPos top = new BlockPos(x, surface - 1, z);
+        BlockState topState = level.getBlockState(top);
+        // A thin snow layer is resolved directly to the mod's layered-snow block rather than through
+        // SmoothMaterials, which only maps base blocks for this worldgen-only lookup: registering it
+        // there would make every thin snow layer look like a generic base block instead of the special
+        // case it is.
+        boolean isSnow = topState.is(Blocks.SNOW);
+        LayeredBlock layered = isSnow ? LayeredSlopesMod.LAYERED_SNOW_BLOCK.get() : SmoothMaterials.layeredFor(topState.getBlock());
+        SmoothColumnRules.TopKind kind = layered == null ? SmoothColumnRules.TopKind.NONE
+                : isSnow ? SmoothColumnRules.TopKind.SNOW
+                : topState.is(Blocks.GRASS_BLOCK) || topState.is(Blocks.MYCELIUM) || topState.is(Blocks.PODZOL) ? SmoothColumnRules.TopKind.GRASSY
+                : SmoothColumnRules.TopKind.PLAIN;
+        boolean coverIsAir = level.getBlockState(top.above()).isAir();
+        boolean belowOccludes = level.getBlockState(top.below()).canOcclude();
+        SurfaceSmoother.Cell cell = SurfaceSmoother.cellOf(SurfaceSmoother.target(around));
+        SmoothColumnRules.Plan plan = SmoothColumnRules.plan(kind, coverIsAir, belowOccludes, surface, cell);
+
+        int cost = surfaceWriteCost(plan.outcome());
+        if (!tickBudget.canAfford(cost)) {
+            return false; // this column's WHOLE operation (including a two-write rise+conversion) must wait, never half-applied
+        }
+        applySurfacePlan(level, top, layered, plan);
+        tickBudget.consume(cost);
         progress.surfaceColumn++;
+        return true;
+    }
+
+    /**
+     * How many real {@code set} calls {@link #applySurfacePlan} makes for a given outcome.
+     * MINECRAFT-630 review: a rising grass/snow column needs TWO writes (the new layered cell,
+     * then the dirt/snow conversion underneath it) -- counting it as one, like every other
+     * outcome, is exactly how the surface-write budget stopped being an actual cap on real writes.
+     */
+    private static int surfaceWriteCost(SmoothColumnRules.Outcome outcome) {
+        return switch (outcome) {
+            case BLOCKED, UNCHANGED -> 0;
+            case RISE_WITH_GRASS_CONVERSION, RISE_WITH_SNOW_CONVERSION -> 2;
+            case RISE, DROP_TO_EMPTY, DROP_TO_PARTIAL -> 1;
+        };
+    }
+
+    /** Performs exactly {@link #surfaceWriteCost}'s worth of real writes for {@code plan} -- never called unless the whole cost already fits the budget. */
+    private static void applySurfacePlan(LevelAccessor level, BlockPos top, LayeredBlock layered, SmoothColumnRules.Plan plan) {
+        switch (plan.outcome()) {
+            case RISE, RISE_WITH_GRASS_CONVERSION, RISE_WITH_SNOW_CONVERSION -> {
+                // The surface rises into the air above: add a layered block there.
+                set(level, top.above(), partial(layered, plan.layers(), Anchor.FLOOR));
+                if (plan.outcome() == SmoothColumnRules.Outcome.RISE_WITH_GRASS_CONVERSION) {
+                    set(level, top, Blocks.DIRT.defaultBlockState()); // a covered grass top turns to dirt
+                } else if (plan.outcome() == SmoothColumnRules.Outcome.RISE_WITH_SNOW_CONVERSION) {
+                    // Unlike every other natural ground top, a thin vanilla snow layer is not already a
+                    // full cube — it can be as little as one of eight layers. The new partial cell rising
+                    // above it needs genuinely full support, so the snow itself becomes a full layered-snow
+                    // block first; leaving it as-is would float the new cell above whatever fraction of the
+                    // block it filled.
+                    set(level, top, partial(layered, LayerMath.MAX_LAYERS, Anchor.FLOOR));
+                }
+            }
+            case DROP_TO_EMPTY -> set(level, top, Blocks.AIR.defaultBlockState()); // blocks above it are air
+            case DROP_TO_PARTIAL -> set(level, top, partial(layered, plan.layers(), Anchor.FLOOR));
+            case BLOCKED, UNCHANGED -> { /* no writes */ }
+        }
     }
 
     /**
@@ -395,7 +478,7 @@ public final class ChunkSmoothing {
      * One interior-smoothing step, at transition granularity: smooths exactly one of the current
      * column's own already-cached transitions (or, for a column inside a structure's footprint or
      * with no transitions left, advances straight to the next column -- both still count as one
-     * step, matching {@link #smoothColumn}'s own structure-footprint short-circuit).
+     * step, matching {@link #stepSurfaceColumn}'s own structure-footprint short-circuit).
      */
     private static void stepInteriorColumn(ServerLevel level, ChunkPos pos, ChunkProgress progress) {
         int dx = progress.interiorColumn / 16;
@@ -524,52 +607,6 @@ public final class ChunkSmoothing {
             }
         }
         return pos.getY() + 1;
-    }
-
-    private static boolean smoothColumn(LevelAccessor level, int x, int z, int[][] around, List<StructureBounds> structures) {
-        if (StructureBounds.containsAny(structures, x, z)) {
-            return false; // inside a structure's footprint
-        }
-        int surface = around[1][1]; // top of the highest solid block
-        BlockPos top = new BlockPos(x, surface - 1, z);
-        BlockState topState = level.getBlockState(top);
-        // A thin snow layer is resolved directly to the mod's layered-snow block rather than through
-        // SmoothMaterials, which only maps base blocks for this worldgen-only lookup: registering it
-        // there would make every thin snow layer look like a generic base block instead of the special
-        // case it is.
-        boolean isSnow = topState.is(Blocks.SNOW);
-        LayeredBlock layered = isSnow ? LayeredSlopesMod.LAYERED_SNOW_BLOCK.get() : SmoothMaterials.layeredFor(topState.getBlock());
-        SmoothColumnRules.TopKind kind = layered == null ? SmoothColumnRules.TopKind.NONE
-                : isSnow ? SmoothColumnRules.TopKind.SNOW
-                : topState.is(Blocks.GRASS_BLOCK) || topState.is(Blocks.MYCELIUM) || topState.is(Blocks.PODZOL) ? SmoothColumnRules.TopKind.GRASSY
-                : SmoothColumnRules.TopKind.PLAIN;
-        boolean coverIsAir = level.getBlockState(top.above()).isAir();
-        boolean belowOccludes = level.getBlockState(top.below()).canOcclude();
-        SurfaceSmoother.Cell cell = SurfaceSmoother.cellOf(SurfaceSmoother.target(around));
-        SmoothColumnRules.Plan plan = SmoothColumnRules.plan(kind, coverIsAir, belowOccludes, surface, cell);
-
-        switch (plan.outcome()) {
-            case BLOCKED, UNCHANGED -> {
-                return false;
-            }
-            case RISE, RISE_WITH_GRASS_CONVERSION, RISE_WITH_SNOW_CONVERSION -> {
-                // The surface rises into the air above: add a layered block there.
-                set(level, top.above(), partial(layered, plan.layers(), Anchor.FLOOR));
-                if (plan.outcome() == SmoothColumnRules.Outcome.RISE_WITH_GRASS_CONVERSION) {
-                    set(level, top, Blocks.DIRT.defaultBlockState()); // a covered grass top turns to dirt
-                } else if (plan.outcome() == SmoothColumnRules.Outcome.RISE_WITH_SNOW_CONVERSION) {
-                    // Unlike every other natural ground top, a thin vanilla snow layer is not already a
-                    // full cube — it can be as little as one of eight layers. The new partial cell rising
-                    // above it needs genuinely full support, so the snow itself becomes a full layered-snow
-                    // block first; leaving it as-is would float the new cell above whatever fraction of the
-                    // block it filled.
-                    set(level, top, partial(layered, LayerMath.MAX_LAYERS, Anchor.FLOOR));
-                }
-            }
-            case DROP_TO_EMPTY -> set(level, top, Blocks.AIR.defaultBlockState()); // blocks above it are air
-            case DROP_TO_PARTIAL -> set(level, top, partial(layered, plan.layers(), Anchor.FLOOR));
-        }
-        return true;
     }
 
     /**

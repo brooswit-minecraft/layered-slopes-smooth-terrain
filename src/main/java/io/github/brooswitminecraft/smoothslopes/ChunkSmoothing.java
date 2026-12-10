@@ -131,6 +131,17 @@ public final class ChunkSmoothing {
      */
     private static final int CHUNK_STEP_BUDGET = 256;
 
+    /**
+     * MINECRAFT-630 Zippy acceptance: {@link #CHUNK_STEP_BUDGET} happens to equal
+     * {@link #CHUNK_COLUMNS}, so without its own, smaller cap the surface pass's block WRITES
+     * (the expensive path the live JFR evidence sampled, coinstalled with Sable) would still all
+     * land in a single call -- a shared budget that merely doesn't exceed a phase's own total
+     * isn't actually bounding that phase. This caps surface writes well below a whole chunk's
+     * worth per call, so even one chunk's surface pass is guaranteed to span multiple ticks; see
+     * {@link SurfaceWriteBudget}.
+     */
+    private static final int SURFACE_STEP_BUDGET = 16;
+
     /** Per-level, per-chunk smoothing progress, surviving across multiple {@link #smooth} calls. */
     private static final Map<ServerLevel, Map<ChunkPos, ChunkProgress>> CHUNK_PROGRESS = new ConcurrentHashMap<>();
 
@@ -268,11 +279,18 @@ public final class ChunkSmoothing {
      * always finishes completely before the halo scan (phase A) starts, which always finishes
      * completely before the interior pass (phase B) starts -- so every halo entry an interior
      * column's 3x3 window needs is guaranteed already cached, and the surface pass's own target
-     * heights never see a half-smoothed neighbour.
+     * heights never see a half-smoothed neighbour. The surface phase additionally stops itself at
+     * {@link SurfaceWriteBudget#capThisCall}, its own smaller per-call cap, rather than running
+     * all the way to {@code CHUNK_STEP_BUDGET} the way phase A/B's naturally-small per-step cost
+     * already does -- see {@link #SURFACE_STEP_BUDGET}'s own doc for why that's required here.
      */
     private static void continueChunk(ServerLevel level, ChunkPos pos, ChunkProgress progress) {
+        int surfaceCallLimit = SurfaceWriteBudget.capThisCall(progress.surfaceColumn, CHUNK_COLUMNS, SURFACE_STEP_BUDGET);
         for (int step = 0; step < CHUNK_STEP_BUDGET && !progress.done(); step++) {
             if (!progress.surfaceDone()) {
+                if (progress.surfaceColumn >= surfaceCallLimit) {
+                    break; // this call's surface-write allotment is used up; resume on a later tick
+                }
                 stepSurfaceColumn(level, pos, progress);
             } else if (!progress.haloDone()) {
                 stepHaloColumn(level, pos, progress);

@@ -20,3 +20,6 @@ bump: minor
   (one column's worth of writes per step, not all 256 in one unbudgeted call), so a coinstalled
   mod that hooks every block change (observed with Sable) can no longer make a single chunk's
   surface smoothing dominate a tick.
+- Fixed: the surface pass now additionally caps itself at 16 columns per call (well below its own
+  256-column total), since the shared per-chunk step budget happened to equal that total and so
+  did not, on its own, actually spread a single chunk's surface writes across more than one tick.

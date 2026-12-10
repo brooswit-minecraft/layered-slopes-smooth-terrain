@@ -1,6 +1,7 @@
 package io.github.brooswitminecraft.smoothslopes;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -8,6 +9,7 @@ import java.util.function.IntPredicate;
 
 import org.junit.jupiter.api.Test;
 
+import io.github.brooswitminecraft.smoothslopes.UndergroundTransitionScan.StepResult;
 import io.github.brooswitminecraft.smoothslopes.UndergroundTransitionScan.Transition;
 
 /**
@@ -74,5 +76,59 @@ class UndergroundTransitionScanTest {
         assertEquals(List.of(new Transition(true, startY + 1), new Transition(false, minY)), found);
         assertEquals(minY, probed.stream().min(Integer::compareTo).orElseThrow(),
                 "must not probe below the dimension's own min build height");
+    }
+
+    /**
+     * MINECRAFT-630 review: {@link UndergroundTransitionScan#step} is what lets {@code
+     * ChunkSmoothing} resume a halo scan at Y granularity (one Y per call) rather than scanning a
+     * whole column in one go -- these pin down its single-step contract directly.
+     */
+    @Test
+    void stepFindsNoTransitionWhenSolidityIsUnchanged() {
+        StepResult result = UndergroundTransitionScan.step(50, true, y -> true);
+        assertEquals(true, result.solid());
+        assertNull(result.transition());
+    }
+
+    @Test
+    void stepFindsACeilingWhenGoingFromSolidToAir() {
+        StepResult result = UndergroundTransitionScan.step(50, true, y -> false);
+        assertEquals(false, result.solid());
+        assertEquals(new Transition(true, 51), result.transition());
+    }
+
+    @Test
+    void stepFindsAFloorWhenGoingFromAirToSolid() {
+        StepResult result = UndergroundTransitionScan.step(50, false, y -> true);
+        assertEquals(true, result.solid());
+        assertEquals(new Transition(false, 50), result.transition());
+    }
+
+    @Test
+    void stepCallsSolidAtExactlyOnce() {
+        int[] calls = {0};
+        UndergroundTransitionScan.step(50, true, y -> {
+            calls[0]++;
+            return true;
+        });
+        assertEquals(1, calls[0], "solidAt must be queried exactly once per step, even when it has a cost or side effect");
+    }
+
+    @Test
+    void repeatedStepsReproduceTheSameResultAsScan() {
+        // Driving step() one Y at a time, carrying prevSolid forward exactly like
+        // ChunkSmoothing.stepHaloColumn does, must find the same transitions scan() finds in one go.
+        int startY = 100;
+        IntPredicate solidAt = y -> y == startY || (y >= 35 && y <= 40);
+        List<Transition> viaSteps = new ArrayList<>();
+        boolean prevSolid = true;
+        for (int y = startY; y >= 0; y--) {
+            StepResult result = UndergroundTransitionScan.step(y, prevSolid, solidAt);
+            if (result.transition() != null) {
+                viaSteps.add(result.transition());
+            }
+            prevSolid = result.solid();
+        }
+        assertEquals(UndergroundTransitionScan.scan(startY, 0, solidAt), viaSteps);
     }
 }

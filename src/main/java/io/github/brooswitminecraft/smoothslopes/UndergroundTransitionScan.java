@@ -26,6 +26,12 @@ final class UndergroundTransitionScan {
     /** One exposed cave floor or ceiling transition: see {@link ChunkSmoothing.Transition}. */
     record Transition(boolean ceiling, int topSolidY) {}
 
+    /**
+     * The result of examining exactly one {@code y}: whether it's solid, and the {@link Transition}
+     * found there relative to the previous {@code y}'s solidity, or {@code null} if it didn't flip.
+     */
+    record StepResult(boolean solid, Transition transition) {}
+
     private UndergroundTransitionScan() {}
 
     /**
@@ -41,14 +47,29 @@ final class UndergroundTransitionScan {
         List<Transition> out = new ArrayList<>();
         boolean prevSolid = true; // startY + 1 is solid ground
         for (int y = startY; y >= minY; y--) {
-            boolean solid = solidAt.test(y);
-            if (solid != prevSolid) {
-                out.add(solid
-                        ? new Transition(false, y) // air above, newly solid below: a floor
-                        : new Transition(true, y + 1)); // solid above, newly air below: a ceiling
+            StepResult result = step(y, prevSolid, solidAt);
+            if (result.transition() != null) {
+                out.add(result.transition());
             }
-            prevSolid = solid;
+            prevSolid = result.solid();
         }
         return out;
+    }
+
+    /**
+     * MINECRAFT-630 review: the single-{@code Y} primitive {@link #scan} is built from, exposed
+     * directly so a caller can walk a column one Y at a time across many calls (resuming at the
+     * next Y, carrying {@code prevSolid} forward itself) instead of scanning an entire, potentially
+     * very tall column in one call -- see {@link ChunkSmoothing}'s halo-scan resumption, which is
+     * what actually needs this. {@code solidAt} is called exactly once per call, so it is safe to
+     * use even when it has a cost or side effect (e.g. counting real block reads).
+     */
+    static StepResult step(int y, boolean prevSolid, IntPredicate solidAt) {
+        boolean solid = solidAt.test(y);
+        Transition transition = solid == prevSolid ? null
+                : solid
+                        ? new Transition(false, y) // air above, newly solid below: a floor
+                        : new Transition(true, y + 1); // solid above, newly air below: a ceiling
+        return new StepResult(solid, transition);
     }
 }

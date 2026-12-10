@@ -1,11 +1,14 @@
 package io.github.brooswitminecraft.smoothslopes;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Predicate;
 
 import net.minecraft.server.level.ServerLevel;
@@ -98,16 +101,12 @@ public final class SmoothSlopesListener {
         }
         Set<ChunkPos> deferred = DEFERRED.computeIfAbsent(serverLevel, l -> ConcurrentHashMap.newKeySet());
         // MINECRAFT-630: ChunkSmoothing.smooth is itself now budgeted and resumable -- a chunk whose
-        // underground pass isn't finished yet returns false and goes straight back onto this same
-        // active queue (not DEFERRED, which is only for a chunk that unloaded) so a later poll in this
-        // tick, or the next tick, continues it. See ChunkSmoothing's own class doc.
-        drain(queue, MAX_CHUNKS_PER_TICK, MAX_CHUNKS_INSPECTED_PER_TICK,
+        // underground pass isn't finished yet returns false and must wait for a genuinely LATER tick
+        // to continue (not DEFERRED, which is only for a chunk that unloaded; see
+        // drainWithDeferredResume for why it isn't simply re-added to this same active queue).
+        drainWithDeferredResume(queue, MAX_CHUNKS_PER_TICK, MAX_CHUNKS_INSPECTED_PER_TICK,
                 pos -> serverLevel.hasChunk(pos.x, pos.z),
-                pos -> {
-                    if (!ChunkSmoothing.smooth(serverLevel, pos)) {
-                        queue.add(pos);
-                    }
-                },
+                pos -> ChunkSmoothing.smooth(serverLevel, pos),
                 deferred::add);
     }
 
@@ -151,6 +150,31 @@ public final class SmoothSlopesListener {
                 defer.accept(item);
             }
         }
+        return processed;
+    }
+
+    /**
+     * MINECRAFT-630 review: {@code step} may now be budgeted/resumable itself ({@link
+     * ChunkSmoothing#smooth}, returning {@code false} for "not yet done"). A not-done item must
+     * resume on a genuinely LATER call to this method -- modelling a later tick -- never within
+     * THIS one: simply re-adding it to {@code queue} mid-{@link #drain} would let it be polled
+     * again immediately (if the active queue happens to be otherwise short enough), finishing an
+     * arbitrarily long piece of work in a single tick after all, exactly the risk budgeting it
+     * was for. So not-done items are collected separately here and appended to {@code queue} only
+     * after {@link #drain} has fully returned, guaranteeing they are not visible to polling again
+     * until the next call.
+     *
+     * @return how many items were actually processed (same meaning as {@link #drain}'s own return)
+     */
+    static <T> int drainWithDeferredResume(Deque<T> queue, int maxProcessed, int maxInspected, Predicate<T> isReady,
+            Function<T, Boolean> step, Consumer<T> defer) {
+        List<T> resumeOnALaterCall = new ArrayList<>();
+        int processed = drain(queue, maxProcessed, maxInspected, isReady, item -> {
+            if (!step.apply(item)) {
+                resumeOnALaterCall.add(item);
+            }
+        }, defer);
+        queue.addAll(resumeOnALaterCall);
         return processed;
     }
 }

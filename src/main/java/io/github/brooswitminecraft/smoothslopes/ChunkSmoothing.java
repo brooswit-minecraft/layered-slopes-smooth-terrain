@@ -85,20 +85,23 @@ import net.minecraft.world.level.levelgen.structure.StructureStart;
  * per-column transition-count cutoff, so a floating island's exposed underside or a deep cave's
  * Nth floor/ceiling is found regardless of how far it sits from the generated surface.
  *
- * <p>MINECRAFT-630 review: a single column's own scan is bounded by the dimension's own (fixed,
- * finite) build height, but the underground pass previously ran all 18x18 halo columns' scans
- * PLUS all 16x16 interior columns' smoothing synchronously in one {@link #smooth} call -- up to
- * 580 unbounded-height column scans in one go, for one queued chunk, inside one tick.
- * {@link SmoothSlopesListener}'s {@code MAX_CHUNKS_PER_TICK} only bounds how many chunks are
- * STARTED per tick; it did nothing to bound how long any one of them took once started. The
- * underground pass is now itself resumable: {@link #smooth} processes at most
- * {@link #UNDERGROUND_WORK_BUDGET} of those 580 column-work-items per call (via
- * {@link BudgetedWork}, see its own class doc for the pure cursor logic and its test), persists
- * its progress per chunk, and returns {@code false} ("not yet done") until every item is
- * processed -- {@link SmoothSlopesListener} re-enqueues a not-done chunk through its existing
- * queue instead of ever dropping its remaining deep transitions. The surface pass (bounded by the
- * chunk's own 256 columns, each a cheap heightmap-seeded scan) is unaffected and still runs eagerly
- * on a chunk's first visit.
+ * <p>MINECRAFT-630 review: a column-granular budget (process N whole columns per call) does not
+ * actually bound processing TIME -- each column's own scan is still one unbounded-height walk, so
+ * a single tall/custom dimension column can dominate a "budgeted" call anyway. The underground
+ * pass is instead resumable at Y-level/transition granularity: {@link #continueUnderground}
+ * processes one Y examined (during the halo scan, {@link #stepHaloColumn}) or one transition
+ * smoothed (during interior smoothing, {@link #stepInteriorColumn}) per unit of
+ * {@link #UNDERGROUND_STEP_BUDGET}, persisting exactly where it left off -- inside a column, not
+ * just between columns -- in {@link UndergroundProgress}. {@link #smooth} returns {@code false}
+ * ("not yet done") until every halo column is scanned and every interior transition smoothed.
+ *
+ * <p>A not-done chunk must also not simply be re-queued into the SAME tick's active queue --
+ * {@link SmoothSlopesListener} collects not-done positions separately while draining and only
+ * appends them back onto the queue after that tick's drain finishes, so a chunk's next slice is
+ * deferred to a genuinely later tick, never resumed repeatedly within the one tick that started
+ * it (see {@link SmoothSlopesListener#onLevelTick}). The surface pass (bounded by the chunk's own
+ * 256 columns, each a cheap heightmap-seeded scan) is unaffected and still runs eagerly on a
+ * chunk's first visit.
  */
 public final class ChunkSmoothing {
     private ChunkSmoothing() {}
@@ -106,15 +109,14 @@ public final class ChunkSmoothing {
     private static final int HALO_SIZE = 18; // the chunk's own 16x16 plus a one-block border on every side
     private static final int HALO_COLUMNS = HALO_SIZE * HALO_SIZE; // 324
     private static final int CHUNK_COLUMNS = 16 * 16; // 256
-    /** Halo columns, then interior columns -- see the class doc. */
-    private static final int UNDERGROUND_WORK_ITEMS = HALO_COLUMNS + CHUNK_COLUMNS; // 580
 
     /**
-     * How many of a chunk's {@link #UNDERGROUND_WORK_ITEMS} underground work items {@link #smooth}
-     * processes per call. Deliberately well under the full 580 so one queued chunk's underground
-     * pass cannot by itself dominate a tick, regardless of how tall the dimension is.
+     * How many Y-levels examined (halo scan) or transitions smoothed (interior pass) {@link #smooth}
+     * does per call. Each unit is one block read or one already-found transition's write decision --
+     * not a whole column -- so this is an actual, real time bound regardless of how tall the
+     * dimension is or how transition-dense a column turns out to be.
      */
-    private static final int UNDERGROUND_WORK_BUDGET = 64;
+    private static final int UNDERGROUND_STEP_BUDGET = 256;
 
     /** Per-level, per-chunk underground-pass progress, surviving across multiple {@link #smooth} calls. */
     private static final Map<ServerLevel, Map<ChunkPos, UndergroundProgress>> UNDERGROUND_PROGRESS = new ConcurrentHashMap<>();
@@ -122,19 +124,41 @@ public final class ChunkSmoothing {
     /**
      * A chunk's underground-pass state between budgeted {@link #smooth} calls: the structure
      * bounds and natural heights resolved once on the chunk's first visit (both cheap/bounded, see
-     * the surface pass), the 18x18 halo's cave-transition lists (filled in lazily, one per halo
-     * work item, as {@link #cursor} passes it), and the cursor itself.
+     * the surface pass), the 18x18 halo's cave-transition lists (filled in as each halo column's
+     * own scan finishes), and the resumable cursors for both the halo scan (which halo column,
+     * which Y within it, and that scan's own carried state) and the interior smoothing pass (which
+     * interior column, which transition within its own already-cached list).
      */
     private static final class UndergroundProgress {
         final int[][] natural;
         final List<StructureBounds> structures;
         @SuppressWarnings("unchecked")
         final List<Transition>[][] halo = new List[HALO_SIZE][HALO_SIZE];
-        int cursor;
+
+        // Halo-scan cursor (phase A): haloColumn in [0, HALO_COLUMNS]; haloColumn == HALO_COLUMNS means phase A is done.
+        int haloColumn;
+        boolean haloColumnStarted;
+        int haloY;
+        int haloMinY;
+        boolean haloPrevSolid;
+        List<Transition> haloAccumulator;
+
+        // Interior-smoothing cursor (phase B, only advances once phase A is fully done): interiorColumn
+        // in [0, CHUNK_COLUMNS]; transitionIndex is this column's own next transition to smooth.
+        int interiorColumn;
+        int transitionIndex;
 
         UndergroundProgress(int[][] natural, List<StructureBounds> structures) {
             this.natural = natural;
             this.structures = structures;
+        }
+
+        boolean haloDone() {
+            return haloColumn >= HALO_COLUMNS;
+        }
+
+        boolean done() {
+            return haloDone() && interiorColumn >= CHUNK_COLUMNS;
         }
     }
 
@@ -158,7 +182,7 @@ public final class ChunkSmoothing {
             levelProgress.put(pos, progress);
         }
         continueUnderground(level, pos, progress);
-        if (BudgetedWork.isDone(progress.cursor, UNDERGROUND_WORK_ITEMS)) {
+        if (progress.done()) {
             levelProgress.remove(pos);
             return true;
         }
@@ -167,8 +191,8 @@ public final class ChunkSmoothing {
 
     /**
      * First visit only: resolves this chunk's structure bounds, runs the (unbounded but cheap,
-     * heightmap-seeded) surface pass, and returns a fresh {@link UndergroundProgress} with its
-     * cursor at 0 -- or {@code null} if a referenced structure could not be resolved, in which case
+     * heightmap-seeded) surface pass, and returns a fresh {@link UndergroundProgress} with both
+     * cursors at 0 -- or {@code null} if a referenced structure could not be resolved, in which case
      * the whole chunk is skipped exactly as before (see {@link #structureBoundsNear}).
      */
     private static UndergroundProgress startChunk(ServerLevel level, ChunkPos pos) {
@@ -231,51 +255,93 @@ public final class ChunkSmoothing {
     }
 
     /**
-     * Advances this chunk's underground-pass cursor by {@link #UNDERGROUND_WORK_BUDGET} work items
-     * (or until it finishes, whichever comes first): halo items (index {@code < HALO_COLUMNS})
-     * compute and cache one halo column's cave transitions; interior items smooth one of the
-     * chunk's own 256 columns against its already-cached 3x3 halo window. Halo items are indexed
-     * before interior items, and {@link BudgetedWork#advance} always processes items in order, so
-     * every halo entry an interior column's 3x3 window needs is guaranteed already cached by the
-     * time that interior item's turn comes -- across however many calls it took to get there.
+     * Advances this chunk's underground pass by up to {@link #UNDERGROUND_STEP_BUDGET} steps (or
+     * until it finishes, whichever comes first), each step either examining one Y during the halo
+     * scan ({@link #stepHaloColumn}) or smoothing one already-found transition during the interior
+     * pass ({@link #stepInteriorColumn}) -- never a whole column in one step. The halo scan (phase
+     * A) always finishes completely, across however many calls that takes, before the interior
+     * pass (phase B) advances at all, so every halo entry an interior column's 3x3 window needs is
+     * guaranteed already cached.
      */
     private static void continueUnderground(ServerLevel level, ChunkPos pos, UndergroundProgress progress) {
-        int x0 = pos.getMinBlockX();
-        int z0 = pos.getMinBlockZ();
-        progress.cursor = BudgetedWork.advance(progress.cursor, UNDERGROUND_WORK_ITEMS, UNDERGROUND_WORK_BUDGET, i -> {
-            if (i < HALO_COLUMNS) {
-                computeHaloColumn(level, pos, progress, i);
+        for (int step = 0; step < UNDERGROUND_STEP_BUDGET && !progress.done(); step++) {
+            if (!progress.haloDone()) {
+                stepHaloColumn(level, pos, progress);
             } else {
-                int columnIndex = i - HALO_COLUMNS;
-                smoothInteriorColumn(level, x0, z0, columnIndex / 16, columnIndex % 16, progress);
+                stepInteriorColumn(level, pos, progress);
             }
-        });
+        }
     }
 
     /**
-     * One halo work item: {@code haloIndex} is {@code hx * HALO_SIZE + hz}, with {@code hx}/{@code
-     * hz} the same {@code dx + 1}/{@code dz + 1} offset-by-one indexing {@link #startChunk}'s own
-     * {@code natural} array uses (so {@code progress.natural[hx][hz]} is already the right height).
-     * Border columns (outside the chunk's own 0..15) are {@code hasChunk}-gated exactly like the
-     * surface pass's border reads, for the same unbounded-neighbour-load reason -- an unloaded
-     * neighbour contributes no transitions at all ({@link CaveTransitionMath}'s own
-     * {@code neighborOrDefault} already treats a missing transition as a no-op).
+     * One halo-scan step, at Y granularity. {@code haloColumn} is {@code hx * HALO_SIZE + hz}, with
+     * {@code hx}/{@code hz} the same {@code dx + 1}/{@code dz + 1} offset-by-one indexing
+     * {@link #startChunk}'s own {@code natural} array uses. A column not yet started either skips
+     * immediately (a border column whose neighbour chunk isn't loaded -- {@code hasChunk}-gated
+     * exactly like the surface pass's border reads, for the same unbounded-neighbour-load reason;
+     * an unloaded neighbour contributes no transitions at all, {@link CaveTransitionMath}'s own
+     * {@code neighborOrDefault} already treats a missing transition as a no-op) or has its scan
+     * state initialised, both counting as this step; a column already in progress examines exactly
+     * one more Y via {@link UndergroundTransitionScan#step}; a column whose Y has passed its own
+     * {@code minY} is finalised into {@link UndergroundProgress#halo} and the cursor moves on.
      */
-    private static void computeHaloColumn(ServerLevel level, ChunkPos pos, UndergroundProgress progress, int haloIndex) {
-        int hx = haloIndex / HALO_SIZE;
-        int hz = haloIndex % HALO_SIZE;
-        int dx = hx - 1;
-        int dz = hz - 1;
-        boolean interior = dx >= 0 && dx <= 15 && dz >= 0 && dz <= 15;
-        int x = pos.getMinBlockX() + dx;
-        int z = pos.getMinBlockZ() + dz;
-        progress.halo[hx][hz] = interior || level.hasChunk(x >> 4, z >> 4)
-                ? transitions(level, x, progress.natural[hx][hz], z)
-                : List.of();
+    private static void stepHaloColumn(ServerLevel level, ChunkPos pos, UndergroundProgress progress) {
+        int hx = progress.haloColumn / HALO_SIZE;
+        int hz = progress.haloColumn % HALO_SIZE;
+        if (!progress.haloColumnStarted) {
+            int dx = hx - 1;
+            int dz = hz - 1;
+            boolean interior = dx >= 0 && dx <= 15 && dz >= 0 && dz <= 15;
+            int x = pos.getMinBlockX() + dx;
+            int z = pos.getMinBlockZ() + dz;
+            if (!interior && !level.hasChunk(x >> 4, z >> 4)) {
+                progress.halo[hx][hz] = List.of();
+                progress.haloColumn++;
+                return;
+            }
+            progress.haloColumnStarted = true;
+            progress.haloY = progress.natural[hx][hz] - 2;
+            progress.haloMinY = level.getMinBuildHeight();
+            progress.haloPrevSolid = true; // haloY + 1 is the natural ground itself
+            progress.haloAccumulator = new ArrayList<>();
+            return;
+        }
+        if (progress.haloY < progress.haloMinY) {
+            progress.halo[hx][hz] = progress.haloAccumulator;
+            progress.haloColumnStarted = false;
+            progress.haloColumn++;
+            return;
+        }
+        int x = pos.getMinBlockX() + (hx - 1);
+        int z = pos.getMinBlockZ() + (hz - 1);
+        int y = progress.haloY;
+        BlockPos.MutableBlockPos probe = new BlockPos.MutableBlockPos(x, y, z);
+        UndergroundTransitionScan.StepResult result = UndergroundTransitionScan.step(y, progress.haloPrevSolid,
+                yy -> isSolidGround(level.getBlockState(probe.setY(yy))));
+        if (result.transition() != null) {
+            progress.haloAccumulator.add(result.transition());
+        }
+        progress.haloPrevSolid = result.solid();
+        progress.haloY--;
     }
 
-    /** One interior work item: smooths this chunk's own column {@code (x0 + dx, z0 + dz)} against its cached 3x3 halo window. */
-    private static void smoothInteriorColumn(ServerLevel level, int x0, int z0, int dx, int dz, UndergroundProgress progress) {
+    /**
+     * One interior-smoothing step, at transition granularity: smooths exactly one of the current
+     * column's own already-cached transitions (or, for a column inside a structure's footprint or
+     * with no transitions left, advances straight to the next column -- both still count as one
+     * step, matching {@link #smoothColumn}'s own structure-footprint short-circuit).
+     */
+    private static void stepInteriorColumn(ServerLevel level, ChunkPos pos, UndergroundProgress progress) {
+        int dx = progress.interiorColumn / 16;
+        int dz = progress.interiorColumn % 16;
+        int x = pos.getMinBlockX() + dx;
+        int z = pos.getMinBlockZ() + dz;
+        List<Transition> own = progress.halo[dx + 1][dz + 1];
+        if (StructureBounds.containsAny(progress.structures, x, z) || progress.transitionIndex >= own.size()) {
+            progress.interiorColumn++;
+            progress.transitionIndex = 0;
+            return;
+        }
         @SuppressWarnings("unchecked")
         List<Transition>[][] around = new List[3][3];
         for (int a = 0; a < 3; a++) {
@@ -283,7 +349,8 @@ public final class ChunkSmoothing {
                 around[a][b] = progress.halo[dx + a][dz + b];
             }
         }
-        smoothUnderground(level, x0 + dx, z0 + dz, around, progress.structures);
+        smoothTransition(level, x, z, around, progress.transitionIndex, own.get(progress.transitionIndex));
+        progress.transitionIndex++;
     }
 
     /** Clamps a halo offset (-1..16) back into this chunk's own 0..15 range, for the unloaded-neighbour fallback. */
@@ -440,43 +507,23 @@ public final class ChunkSmoothing {
     }
 
     /**
-     * Every cave floor/ceiling transition below the natural surface, nearest first, down to the
-     * dimension's own {@code getMinBuildHeight()} (MINECRAFT-630: no surface-relative depth cutoff
-     * and no per-column transition-count cutoff -- see the class doc). Uses the same "solid enough
-     * to stop a falling player" test {@link #groundHeight} does (through leaves/logs, not through
-     * liquids or plants), so a lava lake or lake bed reads the same way a surface lake already
-     * does. The actual transition-finding is {@link UndergroundTransitionScan#scan}, a pure
-     * function kept free of Minecraft types so it is unit-testable without booting.
+     * Uses the same "solid enough to stop a falling player" test {@link #groundHeight} does
+     * (through leaves/logs, not through liquids or plants), so a lava lake or lake bed reads the
+     * same way a surface lake already does. {@link #stepHaloColumn} drives this one Y at a time via
+     * {@link UndergroundTransitionScan#step} rather than scanning a whole column in one call (see
+     * the class doc); no surface-relative depth cutoff or per-column transition-count cutoff
+     * remains (MINECRAFT-630).
      */
-    private static List<Transition> transitions(LevelAccessor level, int x, int naturalSurface, int z) {
-        int minY = level.getMinBuildHeight();
-        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos(x, 0, z);
-        return UndergroundTransitionScan.scan(naturalSurface - 2, minY, y -> isSolidGround(level.getBlockState(pos.setY(y))));
-    }
-
     private static boolean isSolidGround(BlockState state) {
         return !state.isAir() && state.blocksMotion() && !state.is(BlockTags.LEAVES) && !state.is(BlockTags.LOGS);
     }
 
     /**
-     * Smooths every underground transition the centre column has, averaging each against the
-     * neighbouring columns' transition of the same kind at a comparable depth (see
-     * {@link CaveTransitionMath}). {@code transitionsAround[a][b]} is column {@code (x+a-1, z+b-1)}'s
-     * own transition list, precomputed once per chunk by the caller.
+     * Smooths one underground transition, averaging it against the neighbouring columns' own
+     * transition of the same kind at a comparable depth (see {@link CaveTransitionMath}).
+     * {@code transitionsAround[a][b]} is column {@code (x+a-1, z+b-1)}'s own (already fully
+     * computed) transition list.
      */
-    private static boolean smoothUnderground(LevelAccessor level, int x, int z, List<Transition>[][] transitionsAround,
-            List<StructureBounds> structures) {
-        if (StructureBounds.containsAny(structures, x, z)) {
-            return false; // inside a structure's footprint (its own basement/foundation voids included)
-        }
-        List<Transition> own = transitionsAround[1][1];
-        boolean changed = false;
-        for (int i = 0; i < own.size(); i++) {
-            changed |= smoothTransition(level, x, z, transitionsAround, i, own.get(i));
-        }
-        return changed;
-    }
-
     private static boolean smoothTransition(LevelAccessor level, int x, int z, List<Transition>[][] transitionsAround,
             int index, Transition center) {
         boolean ceiling = center.ceiling();

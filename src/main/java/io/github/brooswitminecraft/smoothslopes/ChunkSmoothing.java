@@ -9,6 +9,7 @@ import io.github.brooswitminecraft.layeredslopes.Anchor;
 import io.github.brooswitminecraft.layeredslopes.LayerMath;
 import io.github.brooswitminecraft.layeredslopes.LayeredBlock;
 import io.github.brooswitminecraft.layeredslopes.LayeredSlopesMod;
+import io.github.brooswitminecraft.smoothslopes.UndergroundTransitionScan.Transition;
 
 import it.unimi.dsi.fastutil.longs.LongSet;
 
@@ -76,10 +77,16 @@ import net.minecraft.world.level.levelgen.structure.StructureStart;
  * a cave is not continuous between neighbouring columns, so a neighbour contributes to the
  * averaging kernel only when it has a transition of the same kind at a comparable depth; otherwise
  * the centre's own value stands in (a no-op contribution), which is why an isolated single-column
- * pocket is simply left alone rather than being guessed at. The scan is capped at
- * {@link #MAX_UNDERGROUND_DEPTH} blocks below the natural surface and
- * {@link #MAX_UNDERGROUND_TRANSITIONS} transitions per column so a deep, cavern-riddled column
- * cannot make a single chunk's generation arbitrarily expensive.
+ * pocket is simply left alone rather than being guessed at.
+ *
+ * <p>MINECRAFT-630: the scan runs the full column, from the natural surface down to the
+ * dimension's own {@code getMinBuildHeight()} -- no surface-relative depth cutoff and no
+ * per-column transition-count cutoff, so a floating island's exposed underside or a deep cave's
+ * Nth floor/ceiling is found regardless of how far it sits from the generated surface. This stays
+ * bounded in actual work because a column scan is one array walk no deeper than the dimension's
+ * own (finite) build height, and touches only blocks already loaded as part of this chunk --
+ * the per-tick chunk budget ({@link SmoothSlopesListener#MAX_CHUNKS_PER_TICK}) is what bounds
+ * processing time, not an artificial vertical limit here.
  */
 public final class ChunkSmoothing {
     private ChunkSmoothing() {}
@@ -339,38 +346,18 @@ public final class ChunkSmoothing {
     }
 
     /**
-     * One exposed cave floor or ceiling transition found by {@link #transitions}: {@code ceiling}
-     * is which kind it is, and {@code topSolidY} is the real Y of the solid block that forms it (for
-     * a floor, the ground itself; for a ceiling, the rock whose underside is exposed) -- exactly the
-     * block {@link #groundHeight} would stop on for a floor, generalised to also recognise a ceiling.
-     */
-    private record Transition(boolean ceiling, int topSolidY) {}
-
-    private static final int MAX_UNDERGROUND_DEPTH = 48;
-    private static final int MAX_UNDERGROUND_TRANSITIONS = 6;
-
-    /**
-     * Every cave floor/ceiling transition below the natural surface, nearest first, bounded by
-     * {@link #MAX_UNDERGROUND_DEPTH} and {@link #MAX_UNDERGROUND_TRANSITIONS} so a single column
-     * cannot make chunk generation arbitrarily expensive. Uses the same "solid enough to stop a
-     * falling player" test {@link #groundHeight} does (through leaves/logs, not through liquids or
-     * plants), so a lava lake or lake bed reads the same way a surface lake already does.
+     * Every cave floor/ceiling transition below the natural surface, nearest first, down to the
+     * dimension's own {@code getMinBuildHeight()} (MINECRAFT-630: no surface-relative depth cutoff
+     * and no per-column transition-count cutoff -- see the class doc). Uses the same "solid enough
+     * to stop a falling player" test {@link #groundHeight} does (through leaves/logs, not through
+     * liquids or plants), so a lava lake or lake bed reads the same way a surface lake already
+     * does. The actual transition-finding is {@link UndergroundTransitionScan#scan}, a pure
+     * function kept free of Minecraft types so it is unit-testable without booting.
      */
     private static List<Transition> transitions(LevelAccessor level, int x, int naturalSurface, int z) {
-        List<Transition> out = new ArrayList<>();
-        int minY = Math.max(level.getMinBuildHeight(), naturalSurface - MAX_UNDERGROUND_DEPTH);
-        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos(x, naturalSurface - 1, z);
-        boolean prevSolid = true; // naturalSurface - 1 is the natural ground itself
-        for (pos.setY(naturalSurface - 2); pos.getY() >= minY && out.size() < MAX_UNDERGROUND_TRANSITIONS; pos.move(0, -1, 0)) {
-            boolean solid = isSolidGround(level.getBlockState(pos));
-            if (solid != prevSolid) {
-                out.add(solid
-                        ? new Transition(false, pos.getY()) // air above, newly solid below: a floor
-                        : new Transition(true, pos.getY() + 1)); // solid above, newly air below: a ceiling
-            }
-            prevSolid = solid;
-        }
-        return out;
+        int minY = level.getMinBuildHeight();
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos(x, 0, z);
+        return UndergroundTransitionScan.scan(naturalSurface - 2, minY, y -> isSolidGround(level.getBlockState(pos.setY(y))));
     }
 
     private static boolean isSolidGround(BlockState state) {

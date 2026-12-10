@@ -88,20 +88,30 @@ import net.minecraft.world.level.levelgen.structure.StructureStart;
  * <p>MINECRAFT-630 review: a column-granular budget (process N whole columns per call) does not
  * actually bound processing TIME -- each column's own scan is still one unbounded-height walk, so
  * a single tall/custom dimension column can dominate a "budgeted" call anyway. The underground
- * pass is instead resumable at Y-level/transition granularity: {@link #continueUnderground}
- * processes one Y examined (during the halo scan, {@link #stepHaloColumn}) or one transition
- * smoothed (during interior smoothing, {@link #stepInteriorColumn}) per unit of
- * {@link #UNDERGROUND_STEP_BUDGET}, persisting exactly where it left off -- inside a column, not
- * just between columns -- in {@link UndergroundProgress}. {@link #smooth} returns {@code false}
- * ("not yet done") until every halo column is scanned and every interior transition smoothed.
+ * pass is instead resumable at Y-level/transition granularity: {@link #continueChunk} processes
+ * one Y examined (during the halo scan, {@link #stepHaloColumn}) or one transition smoothed
+ * (during interior smoothing, {@link #stepInteriorColumn}) per unit of {@link #CHUNK_STEP_BUDGET},
+ * persisting exactly where it left off -- inside a column, not just between columns -- in
+ * {@link ChunkProgress}. {@link #smooth} returns {@code false} ("not yet done") until every halo
+ * column is scanned and every interior transition smoothed.
  *
  * <p>A not-done chunk must also not simply be re-queued into the SAME tick's active queue --
  * {@link SmoothSlopesListener} collects not-done positions separately while draining and only
  * appends them back onto the queue after that tick's drain finishes, so a chunk's next slice is
  * deferred to a genuinely later tick, never resumed repeatedly within the one tick that started
- * it (see {@link SmoothSlopesListener#onLevelTick}). The surface pass (bounded by the chunk's own
- * 256 columns, each a cheap heightmap-seeded scan) is unaffected and still runs eagerly on a
- * chunk's first visit.
+ * it (see {@link SmoothSlopesListener#onLevelTick}).
+ *
+ * <p>MINECRAFT-630 Zippy acceptance (Sable coinstalled): the surface pass was left eager/unbudgeted
+ * on the assumption that 256 heightmap-seeded READS were cheap -- but its block WRITES ({@link
+ * #smoothColumn}'s own {@link #set}) are not free when a coinstalled physics mod like Sable hooks
+ * every block change: live JFR evidence showed {@code SmoothSlopesListener.drain ->
+ * ChunkSmoothing.startChunk -> smoothColumn -> set -> Sable handleBlockChange ->
+ * VoxelNeighborhoodState -> ServerChunkCache.getChunk} on the sampled server stack, with tick time
+ * during fresh-terrain generation far above a warmed, stationary control. The surface pass is now
+ * budgeted exactly like the halo/interior passes, as the SAME chunk's phase 0 (one column's {@link
+ * #smoothColumn} call per step, via {@link #stepSurfaceColumn}) -- so Sable's own per-write
+ * neighbourhood cost is contained by the same per-tick budget as everything else, instead of all
+ * 256 of a chunk's writes landing in one unbudgeted call.
  */
 public final class ChunkSmoothing {
     private ChunkSmoothing() {}
@@ -111,29 +121,34 @@ public final class ChunkSmoothing {
     private static final int CHUNK_COLUMNS = 16 * 16; // 256
 
     /**
-     * How many Y-levels examined (halo scan) or transitions smoothed (interior pass) {@link #smooth}
-     * does per call. Each unit is one block read or one already-found transition's write decision --
-     * not a whole column -- so this is an actual, real time bound regardless of how tall the
-     * dimension is or how transition-dense a column turns out to be.
+     * How many steps of this chunk's work -- one surface column written ({@link #stepSurfaceColumn}),
+     * one halo Y examined ({@link #stepHaloColumn}), or one interior transition smoothed
+     * ({@link #stepInteriorColumn}) -- {@link #smooth} does per call. Each unit is one block read,
+     * one block write, or one already-found transition's write decision -- never a whole column --
+     * so this is an actual, real time bound regardless of how tall the dimension is, how
+     * transition-dense a column turns out to be, or how expensive a coinstalled mod's own
+     * block-change hook (e.g. Sable's) makes each individual write.
      */
-    private static final int UNDERGROUND_STEP_BUDGET = 256;
+    private static final int CHUNK_STEP_BUDGET = 256;
 
-    /** Per-level, per-chunk underground-pass progress, surviving across multiple {@link #smooth} calls. */
-    private static final Map<ServerLevel, Map<ChunkPos, UndergroundProgress>> UNDERGROUND_PROGRESS = new ConcurrentHashMap<>();
+    /** Per-level, per-chunk smoothing progress, surviving across multiple {@link #smooth} calls. */
+    private static final Map<ServerLevel, Map<ChunkPos, ChunkProgress>> CHUNK_PROGRESS = new ConcurrentHashMap<>();
 
     /**
-     * A chunk's underground-pass state between budgeted {@link #smooth} calls: the structure
-     * bounds and natural heights resolved once on the chunk's first visit (both cheap/bounded, see
-     * the surface pass), the 18x18 halo's cave-transition lists (filled in as each halo column's
-     * own scan finishes), and the resumable cursors for both the halo scan (which halo column,
-     * which Y within it, and that scan's own carried state) and the interior smoothing pass (which
-     * interior column, which transition within its own already-cached list).
+     * A chunk's full smoothing state between budgeted {@link #smooth} calls: the structure bounds
+     * and natural heights resolved once on the chunk's first visit (both read-only and cheap), the
+     * resumable surface-column cursor (phase 0), the 18x18 halo's cave-transition lists (filled in
+     * as each halo column's own scan finishes, phase A) with its own resumable cursor, and the
+     * interior-smoothing cursor (phase B, which only advances once phase A is fully done).
      */
-    private static final class UndergroundProgress {
+    private static final class ChunkProgress {
         final int[][] natural;
         final List<StructureBounds> structures;
         @SuppressWarnings("unchecked")
         final List<Transition>[][] halo = new List[HALO_SIZE][HALO_SIZE];
+
+        // Surface cursor (phase 0): surfaceColumn in [0, CHUNK_COLUMNS]; == CHUNK_COLUMNS means done.
+        int surfaceColumn;
 
         // Halo-scan cursor (phase A): haloColumn in [0, HALO_COLUMNS]; haloColumn == HALO_COLUMNS means phase A is done.
         // haloScan is null exactly when haloColumn's own scan has not started yet; haloColumnIsBorder
@@ -147,9 +162,13 @@ public final class ChunkSmoothing {
         int interiorColumn;
         int transitionIndex;
 
-        UndergroundProgress(int[][] natural, List<StructureBounds> structures) {
+        ChunkProgress(int[][] natural, List<StructureBounds> structures) {
             this.natural = natural;
             this.structures = structures;
+        }
+
+        boolean surfaceDone() {
+            return surfaceColumn >= CHUNK_COLUMNS;
         }
 
         boolean haloDone() {
@@ -157,13 +176,13 @@ public final class ChunkSmoothing {
         }
 
         boolean done() {
-            return haloDone() && interiorColumn >= CHUNK_COLUMNS;
+            return surfaceDone() && haloDone() && interiorColumn >= CHUNK_COLUMNS;
         }
     }
 
-    /** Clears a level's in-progress underground work, e.g. on level unload. */
+    /** Clears a level's in-progress smoothing work, e.g. on level unload. */
     static void forgetLevel(ServerLevel level) {
-        UNDERGROUND_PROGRESS.remove(level);
+        CHUNK_PROGRESS.remove(level);
     }
 
     /** @return whether this chunk's smoothing is now fully done; {@code false} means the caller must call back in later. */
@@ -171,8 +190,8 @@ public final class ChunkSmoothing {
         if (!SmoothSlopesConfig.WORLDGEN_SMOOTHING.get()) {
             return true;
         }
-        Map<ChunkPos, UndergroundProgress> levelProgress = UNDERGROUND_PROGRESS.computeIfAbsent(level, l -> new ConcurrentHashMap<>());
-        UndergroundProgress progress = levelProgress.get(pos);
+        Map<ChunkPos, ChunkProgress> levelProgress = CHUNK_PROGRESS.computeIfAbsent(level, l -> new ConcurrentHashMap<>());
+        ChunkProgress progress = levelProgress.get(pos);
         if (progress == null) {
             progress = startChunk(level, pos);
             if (progress == null) {
@@ -180,7 +199,7 @@ public final class ChunkSmoothing {
             }
             levelProgress.put(pos, progress);
         }
-        continueUnderground(level, pos, progress);
+        continueChunk(level, pos, progress);
         if (progress.done()) {
             levelProgress.remove(pos);
             return true;
@@ -189,12 +208,13 @@ public final class ChunkSmoothing {
     }
 
     /**
-     * First visit only: resolves this chunk's structure bounds, runs the (unbounded but cheap,
-     * heightmap-seeded) surface pass, and returns a fresh {@link UndergroundProgress} with both
-     * cursors at 0 -- or {@code null} if a referenced structure could not be resolved, in which case
-     * the whole chunk is skipped exactly as before (see {@link #structureBoundsNear}).
+     * First visit only: resolves this chunk's structure bounds and natural heights (both read-only
+     * and cheap -- unaffected by the Zippy finding above, which is about block WRITES) and returns a
+     * fresh {@link ChunkProgress} with every cursor at 0 -- or {@code null} if a referenced
+     * structure could not be resolved, in which case the whole chunk is skipped exactly as before
+     * (see {@link #structureBoundsNear}).
      */
-    private static UndergroundProgress startChunk(ServerLevel level, ChunkPos pos) {
+    private static ChunkProgress startChunk(ServerLevel level, ChunkPos pos) {
         int x0 = pos.getMinBlockX();
         int z0 = pos.getMinBlockZ();
 
@@ -239,37 +259,41 @@ public final class ChunkSmoothing {
                         : natural[clampToChunk(dx) + 1][clampToChunk(dz) + 1];
             }
         }
-        int[][] around = new int[3][3];
-        for (int dx = 0; dx < 16; dx++) {
-            for (int dz = 0; dz < 16; dz++) {
-                for (int a = 0; a < 3; a++) {
-                    for (int b = 0; b < 3; b++) {
-                        around[a][b] = natural[dx + a][dz + b];
-                    }
-                }
-                smoothColumn(level, x0 + dx, z0 + dz, around, structureBounds);
-            }
-        }
-        return new UndergroundProgress(natural, structureBounds);
+        return new ChunkProgress(natural, structureBounds);
     }
 
     /**
-     * Advances this chunk's underground pass by up to {@link #UNDERGROUND_STEP_BUDGET} steps (or
-     * until it finishes, whichever comes first), each step either examining one Y during the halo
-     * scan ({@link #stepHaloColumn}) or smoothing one already-found transition during the interior
-     * pass ({@link #stepInteriorColumn}) -- never a whole column in one step. The halo scan (phase
-     * A) always finishes completely, across however many calls that takes, before the interior
-     * pass (phase B) advances at all, so every halo entry an interior column's 3x3 window needs is
-     * guaranteed already cached.
+     * Advances this chunk's smoothing by up to {@link #CHUNK_STEP_BUDGET} steps (or until it
+     * finishes, whichever comes first): the surface pass (phase 0, {@link #stepSurfaceColumn})
+     * always finishes completely before the halo scan (phase A) starts, which always finishes
+     * completely before the interior pass (phase B) starts -- so every halo entry an interior
+     * column's 3x3 window needs is guaranteed already cached, and the surface pass's own target
+     * heights never see a half-smoothed neighbour.
      */
-    private static void continueUnderground(ServerLevel level, ChunkPos pos, UndergroundProgress progress) {
-        for (int step = 0; step < UNDERGROUND_STEP_BUDGET && !progress.done(); step++) {
-            if (!progress.haloDone()) {
+    private static void continueChunk(ServerLevel level, ChunkPos pos, ChunkProgress progress) {
+        for (int step = 0; step < CHUNK_STEP_BUDGET && !progress.done(); step++) {
+            if (!progress.surfaceDone()) {
+                stepSurfaceColumn(level, pos, progress);
+            } else if (!progress.haloDone()) {
                 stepHaloColumn(level, pos, progress);
             } else {
                 stepInteriorColumn(level, pos, progress);
             }
         }
+    }
+
+    /** One surface-pass step: smooths this chunk's own column {@code (x0 + dx, z0 + dz)} against its 3x3 natural-height window. */
+    private static void stepSurfaceColumn(ServerLevel level, ChunkPos pos, ChunkProgress progress) {
+        int dx = progress.surfaceColumn / 16;
+        int dz = progress.surfaceColumn % 16;
+        int[][] around = new int[3][3];
+        for (int a = 0; a < 3; a++) {
+            for (int b = 0; b < 3; b++) {
+                around[a][b] = progress.natural[dx + a][dz + b];
+            }
+        }
+        smoothColumn(level, pos.getMinBlockX() + dx, pos.getMinBlockZ() + dz, around, progress.structures);
+        progress.surfaceColumn++;
     }
 
     /**
@@ -285,7 +309,7 @@ public final class ChunkSmoothing {
      * loaded) BEFORE {@link HaloColumnScan#step} ever touches a block, every single step, not just
      * when the scan started -- the neighbour may have unloaded on an earlier tick since.
      */
-    private static void stepHaloColumn(ServerLevel level, ChunkPos pos, UndergroundProgress progress) {
+    private static void stepHaloColumn(ServerLevel level, ChunkPos pos, ChunkProgress progress) {
         int hx = progress.haloColumn / HALO_SIZE;
         int hz = progress.haloColumn % HALO_SIZE;
         int dx = hx - 1;
@@ -324,7 +348,7 @@ public final class ChunkSmoothing {
      * with no transitions left, advances straight to the next column -- both still count as one
      * step, matching {@link #smoothColumn}'s own structure-footprint short-circuit).
      */
-    private static void stepInteriorColumn(ServerLevel level, ChunkPos pos, UndergroundProgress progress) {
+    private static void stepInteriorColumn(ServerLevel level, ChunkPos pos, ChunkProgress progress) {
         int dx = progress.interiorColumn / 16;
         int dz = progress.interiorColumn % 16;
         int x = pos.getMinBlockX() + dx;

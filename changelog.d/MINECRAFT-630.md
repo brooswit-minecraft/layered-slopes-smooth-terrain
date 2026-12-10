@@ -16,3 +16,7 @@ bump: minor
   slice (not just when that column's scan started), so a neighbour that unloads between slices is
   never read into -- it is abandoned (contributing no transitions) instead of forcing a synchronous
   chunk load.
+- Fixed: the surface pass's block writes are now budgeted the same way as the underground pass
+  (one column's worth of writes per step, not all 256 in one unbudgeted call), so a coinstalled
+  mod that hooks every block change (observed with Sable) can no longer make a single chunk's
+  surface smoothing dominate a tick.

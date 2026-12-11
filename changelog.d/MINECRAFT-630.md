@@ -58,3 +58,10 @@ bump: minor
   own natural heights: forcing a read of a chunk whose own load this very step was already
   triggered by can never cascade into loading or generating anything else, unlike forcing a
   neighbour -- the actual risk the non-waiting lookup exists for.
+- Fixed: the border-column natural-height read (an already-resolved neighbour `ChunkAccess`,
+  used for every halo/border sample) and the chunk's own natural-height read disagreed with each
+  other on the same column's real topmost solid block by exactly one -- `ChunkAccess.getHeight`
+  already returns one less than the raw heightmap value, but the code subtracted one from it
+  again on top of that, landing one block too low (on the dirt a grass block sits on, not the
+  grass block itself) every time. This silently misclassified real grassy surfaces as plain ones
+  along chunk borders and skipped their layered-grass conversion.

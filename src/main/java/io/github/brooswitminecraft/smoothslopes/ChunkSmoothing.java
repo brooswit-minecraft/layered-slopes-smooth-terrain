@@ -691,7 +691,7 @@ public final class ChunkSmoothing {
      * ground (see the class doc) — so it is explicitly discovered and added back in afterwards.
      */
     private static int groundHeight(LevelAccessor level, int x, int z, boolean roundLayered) {
-        int startY = level.getHeight(Heightmap.Types.OCEAN_FLOOR, x, z) - 1;
+        int startY = HeightmapConvention.startYFromLevelHeight(level.getHeight(Heightmap.Types.OCEAN_FLOOR, x, z));
         return groundHeight(level, startY, level.getMinBuildHeight(), x, z, roundLayered);
     }
 
@@ -702,9 +702,18 @@ public final class ChunkSmoothing {
      * applies to halo reads. {@code ChunkAccess.getHeight} takes CHUNK-LOCAL coordinates (0..15),
      * unlike {@code LevelAccessor.getHeight}'s world coordinates, which is the one difference from
      * the level-based overload above.
+     *
+     * <p>MINECRAFT-630 review (comment 58233, verified against the exact installed NeoForge
+     * bytecode): {@code LevelReader.getHeight} is {@code chunk.getHeight(type, x&15, z&15) + 1} --
+     * it adds back a one that {@code ChunkAccess.getHeight} itself already subtracted from the raw
+     * {@code Heightmap.getFirstAvailable}. So the level-based overload's own "-1" (above) is what
+     * recovers the real topmost solid block's Y from {@code level.getHeight}'s result, but {@code
+     * chunk.getHeight} is ALREADY that value -- applying the SAME "-1" here double-subtracted,
+     * landing one block too low (e.g. on the dirt a grass block sits on, not the grass block
+     * itself) every time. See {@link HeightmapConvention} for the pure, unit-tested arithmetic.
      */
     private static int groundHeight(ChunkAccess chunk, int minY, int x, int z, boolean roundLayered) {
-        int startY = chunk.getHeight(Heightmap.Types.OCEAN_FLOOR, x & 15, z & 15) - 1;
+        int startY = HeightmapConvention.startYFromChunkHeight(chunk.getHeight(Heightmap.Types.OCEAN_FLOOR, x & 15, z & 15));
         return groundHeight(chunk, startY, minY, x, z, roundLayered);
     }
 

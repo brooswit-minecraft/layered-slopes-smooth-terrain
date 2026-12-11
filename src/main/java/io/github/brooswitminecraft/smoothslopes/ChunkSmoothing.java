@@ -17,6 +17,7 @@ import it.unimi.dsi.fastutil.longs.LongSet;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.BlockTags;
+import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.LevelAccessor;
 import net.minecraft.world.level.block.Block;
@@ -282,20 +283,28 @@ public final class ChunkSmoothing {
         // The chunk's own 16x16 columns are always loaded (this is that chunk); the border belongs to
         // neighbouring chunks that may not be. Unlike the worldgen-Feature-time version this replaced
         // (which only ever ran inside a WorldGenRegion, whose own bounded cache made every neighbour read
-        // safe automatically), this runs against a real ServerLevel: EVERY border read is gated on
-        // hasChunk first, because an ungated LevelAccessor.getBlockState/getHeight on a real level forces
-        // that neighbour chunk to load (and, if it does not exist yet, to generate) -- which then fires
-        // its own ChunkEvent.Load, which queues more smoothing, whose own halo forces its neighbours,
-        // without bound (confirmed live: an unbounded chunk-generation cascade that never finished a
-        // GameTestServer boot). An unloaded neighbour instead falls back to the nearest already-known
-        // (interior) column's own height -- the same "assume flat continuation" no-op this mod's border
-        // handling already relies on elsewhere -- never a read into that neighbour's chunk.
+        // safe automatically), this runs against a real ServerLevel, so a border read must never be able
+        // to force that neighbour chunk to load (and, if it does not exist yet, to generate) -- which
+        // would then fire its own ChunkEvent.Load, which queues more smoothing, whose own halo forces its
+        // neighbours, without bound (confirmed live: an unbounded chunk-generation cascade that never
+        // finished a GameTestServer boot).
+        //
+        // MINECRAFT-630 review: a `hasChunk` check followed by a SEPARATE `level.getBlockState`/
+        // `getHeight` call is not enough -- the two are not atomic, and the level's own convenience
+        // reads resolve the chunk through a force-capable path regardless of what an earlier `hasChunk`
+        // found (live JFR evidence of exactly this gap forcing a synchronous load, same shape as
+        // stepHaloColumn's). `loadedChunkOrNull` resolves the neighbour chunk once, via the
+        // non-forcing overload, and every read below goes straight to that same already-resolved
+        // reference, never back through the level -- an unavailable neighbour instead falls back to
+        // the nearest already-known (interior) column's own height, the same "assume flat
+        // continuation" no-op this mod's border handling already relies on elsewhere.
         int[][] natural = new int[HALO_SIZE][HALO_SIZE];
         for (int dx = 0; dx <= 15; dx++) {
             for (int dz = 0; dz <= 15; dz++) {
                 natural[dx + 1][dz + 1] = groundHeight(level, x0 + dx, z0 + dz, false);
             }
         }
+        int minY = level.getMinBuildHeight();
         for (int dx = -1; dx <= 16; dx++) {
             for (int dz = -1; dz <= 16; dz++) {
                 if (dx >= 0 && dx <= 15 && dz >= 0 && dz <= 15) {
@@ -303,8 +312,9 @@ public final class ChunkSmoothing {
                 }
                 int x = x0 + dx;
                 int z = z0 + dz;
-                natural[dx + 1][dz + 1] = level.hasChunk(x >> 4, z >> 4)
-                        ? groundHeight(level, x, z, true)
+                ChunkAccess neighborChunk = loadedChunkOrNull(level, x >> 4, z >> 4);
+                natural[dx + 1][dz + 1] = neighborChunk != null
+                        ? groundHeight(neighborChunk, minY, x, z, true)
                         : natural[clampToChunk(dx) + 1][clampToChunk(dz) + 1];
             }
         }
@@ -492,9 +502,11 @@ public final class ChunkSmoothing {
      * never forces a load, unlike {@code level.getBlockState}/{@code level.getChunk(x, z)}'s own
      * convenience paths. Reading block state off the returned reference directly, rather than
      * going back through the level for each read, is what makes that read race-proof: there is no
-     * separate "is it loaded" step for anything to happen in between.
+     * separate "is it loaded" step for anything to happen in between. Package-private (not
+     * {@code private}) specifically so {@link CoinstalledGameTests} can call this exact method
+     * directly as a production-path regression -- see its own class doc.
      */
-    private static ChunkAccess loadedChunkOrNull(ServerLevel level, int chunkX, int chunkZ) {
+    static ChunkAccess loadedChunkOrNull(ServerLevel level, int chunkX, int chunkZ) {
         return level.getChunk(chunkX, chunkZ, ChunkStatus.FULL, false);
     }
 
@@ -612,20 +624,38 @@ public final class ChunkSmoothing {
      * ground (see the class doc) — so it is explicitly discovered and added back in afterwards.
      */
     private static int groundHeight(LevelAccessor level, int x, int z, boolean roundLayered) {
-        int minY = level.getMinBuildHeight();
-        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos(x, level.getHeight(Heightmap.Types.OCEAN_FLOOR, x, z) - 1, z);
+        int startY = level.getHeight(Heightmap.Types.OCEAN_FLOOR, x, z) - 1;
+        return groundHeight(level, startY, level.getMinBuildHeight(), x, z, roundLayered);
+    }
+
+    /**
+     * MINECRAFT-630 review: the border-column overload of {@link #groundHeight}, reading off an
+     * already-resolved {@link ChunkAccess} (see {@link #loadedChunkOrNull}) instead of going back
+     * through the level for every read -- the same race-proofing {@link #stepHaloColumn} already
+     * applies to halo reads. {@code ChunkAccess.getHeight} takes CHUNK-LOCAL coordinates (0..15),
+     * unlike {@code LevelAccessor.getHeight}'s world coordinates, which is the one difference from
+     * the level-based overload above.
+     */
+    private static int groundHeight(ChunkAccess chunk, int minY, int x, int z, boolean roundLayered) {
+        int startY = chunk.getHeight(Heightmap.Types.OCEAN_FLOOR, x & 15, z & 15) - 1;
+        return groundHeight(chunk, startY, minY, x, z, roundLayered);
+    }
+
+    /** The shared scan both {@link #groundHeight} overloads above drive, against any {@link BlockGetter} -- a real level or a single already-resolved chunk alike. */
+    private static int groundHeight(BlockGetter source, int startY, int minY, int x, int z, boolean roundLayered) {
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos(x, startY, z);
         while (pos.getY() > minY) {
-            BlockState state = level.getBlockState(pos);
+            BlockState state = source.getBlockState(pos);
             if (!state.isAir() && state.blocksMotion() && !state.is(BlockTags.LEAVES) && !state.is(BlockTags.LOGS)) {
                 break;
             }
             pos.move(0, -1, 0);
         }
-        if (level.getBlockState(pos.above()).is(Blocks.SNOW)) {
+        if (source.getBlockState(pos.above()).is(Blocks.SNOW)) {
             pos.move(0, 1, 0);
         }
         if (roundLayered && pos.getY() > minY) {
-            BlockState ground = level.getBlockState(pos);
+            BlockState ground = source.getBlockState(pos);
             if (ground.getBlock() instanceof LayeredBlock && !ground.getValue(LayeredBlock.ANCHOR).isCeiling()) {
                 return (int) Math.round(pos.getY() + ground.getValue(LayeredBlock.LAYERS) / 16.0);
             }

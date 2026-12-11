@@ -25,11 +25,14 @@ class RuntimeEvidenceError(ValueError):
     """The GameTest log cannot prove a complete, non-trivial run."""
 
 
-EXPECTED_REQUIRED_TEST_COUNT = 2  # smoothMaterialsResolves.../structureAdjustBoundingBoxVanillaBehaviorStaysAsExpected
+EXPECTED_REQUIRED_TEST_COUNT = 4  # smoothMaterialsResolves.../structureAdjustBoundingBoxVanillaBehaviorStaysAsExpected
 # MINECRAFT-619 dropped a third test, smoothSurfaceFeatureIsRegistered: this mod no longer
 # registers a worldgen Feature at all (worldgen smoothing now runs from a runtime chunk-load
 # hook instead, so it reaches untagged custom/private-dimension biomes too), so there is nothing
 # left for that test to assert about a registered Feature.
+# MINECRAFT-630 review added two more in this same existing suite (not a new boot suite):
+# loadedChunkOrNullNeverForcesAChunkToLoad and loadedChunkOrNullResolvesAnAlreadyLoadedChunkToTheRealOne,
+# the production-path regression for the no-load-path chunk-read fix.
 
 
 def verify_runtime_log(log_text):

@@ -37,3 +37,7 @@ bump: minor
   were two separate calls with a gap between them. Every halo column, border or interior, now
   resolves its own chunk fresh each step via a single non-forcing lookup and reads block state
   directly off that same reference, so a check can never go stale before the read it gates.
+- Fixed: the same check-then-read gap in the surface pass's own border natural-height reads (used
+  to seed both the surface target heights and the halo scan's own starting depth) -- now resolved
+  the same race-proof way, falling back to the nearest already-known interior column's height when
+  a neighbour isn't loaded, same as before.

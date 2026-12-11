@@ -92,3 +92,9 @@ bump: minor
   anything at all, repeating forever. The very first column's worth of work each tick is now
   always let through regardless of the ceiling, guaranteeing real forward progress every tick
   while every write after that first one stays bounded exactly as before.
+- Changed: the surface pass's own block reads and writes now go through the one chunk reference
+  already resolved for that whole chunk's resumed work, instead of each independently re-resolving
+  it through the level. Reducing (though, without the exact coinstalled mod in hand to confirm
+  against, not proven to eliminate) how many times that resolution happens per write is aimed
+  specifically at a measured stall where a coinstalled mod's own hook on that resolution made each
+  real write far more expensive than throttling how many begin per tick alone could address.

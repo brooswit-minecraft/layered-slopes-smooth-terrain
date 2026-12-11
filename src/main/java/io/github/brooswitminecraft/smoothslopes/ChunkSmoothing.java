@@ -387,13 +387,16 @@ public final class ChunkSmoothing {
      * falling through to a direct level read of a possibly-not-ready chunk.
      */
     private static void continueChunk(ServerLevel level, ChunkPos pos, ChunkProgress progress) {
-        if (loadedChunkOrNull(level, pos.x, pos.z) == null) {
+        ChunkAccess ownChunk = loadedChunkOrNull(level, pos.x, pos.z);
+        if (ownChunk == null) {
             return; // not currently FULL -- defer this chunk's whole resumption to a later tick, untouched
         }
+        // loadedChunkOrNull already confirmed this is a LevelChunk (never any other ChunkAccess subtype).
+        LevelChunk chunk = (LevelChunk) ownChunk;
         TickWriteBudget tickBudget = SURFACE_WRITE_BUDGET_THIS_TICK.forKey(level);
         for (int step = 0; step < CHUNK_STEP_BUDGET && !progress.done(); step++) {
             if (!progress.surfaceDone()) {
-                if (!stepSurfaceColumn(level, pos, progress, tickBudget)) {
+                if (!stepSurfaceColumn(level, chunk, pos, progress, tickBudget)) {
                     break; // this column's own whole write cost doesn't fit what remains this tick; resume later, column untouched
                 }
             } else if (!progress.haloDone()) {
@@ -414,8 +417,23 @@ public final class ChunkSmoothing {
      * @return whether this column was actually processed (written and advanced, or a free
      *         zero-cost outcome); {@code false} means deferred, and the caller must stop this
      *         call's surface phase entirely rather than skip ahead to a different column
+     *
+     * <p>MINECRAFT-630 review (Zippy, comment 58320 -- a repeat Sable tick-time stall, WORSE
+     * after the write-count/time budget alone): the JFR evidence ties the stall to {@code
+     * applySurfacePlan} specifically, every sample alongside Sable's own {@code
+     * LevelAccelerator.grabChunkFast}. Reading through {@code level} here (for {@code topState}
+     * and its two neighbours) each independently re-resolves this chunk via {@code
+     * Level.getBlockState -> getChunkAt}, the same resolution {@code Level.setBlock} ALSO redoes
+     * internally for the write itself -- every one of those is a separate opportunity for
+     * whatever Sable's accelerator wraps around normal chunk access to run again. All three reads
+     * here, and the write itself (see {@link #applySurfacePlan}), now go through the SAME
+     * already-resolved {@code chunk} reference instead, cutting that down to the one resolution
+     * {@link #continueChunk} already did for this whole call. This reduces, but is not proven to
+     * eliminate, the measured stall -- Sable's own source is not available to confirm exactly
+     * where its hook runs; a matching Zippy rerun is the only way to confirm whether this is
+     * sufficient on its own.
      */
-    private static boolean stepSurfaceColumn(ServerLevel level, ChunkPos pos, ChunkProgress progress, TickWriteBudget tickBudget) {
+    private static boolean stepSurfaceColumn(ServerLevel level, LevelChunk chunk, ChunkPos pos, ChunkProgress progress, TickWriteBudget tickBudget) {
         int dx = progress.surfaceColumn / 16;
         int dz = progress.surfaceColumn % 16;
         int x = pos.getMinBlockX() + dx;
@@ -432,7 +450,7 @@ public final class ChunkSmoothing {
         }
         int surface = around[1][1]; // top of the highest solid block
         BlockPos top = new BlockPos(x, surface - 1, z);
-        BlockState topState = level.getBlockState(top);
+        BlockState topState = chunk.getBlockState(top);
         // A thin snow layer is resolved directly to the mod's layered-snow block rather than through
         // SmoothMaterials, which only maps base blocks for this worldgen-only lookup: registering it
         // there would make every thin snow layer look like a generic base block instead of the special
@@ -443,8 +461,8 @@ public final class ChunkSmoothing {
                 : isSnow ? SmoothColumnRules.TopKind.SNOW
                 : topState.is(Blocks.GRASS_BLOCK) || topState.is(Blocks.MYCELIUM) || topState.is(Blocks.PODZOL) ? SmoothColumnRules.TopKind.GRASSY
                 : SmoothColumnRules.TopKind.PLAIN;
-        boolean coverIsAir = level.getBlockState(top.above()).isAir();
-        boolean belowOccludes = level.getBlockState(top.below()).canOcclude();
+        boolean coverIsAir = chunk.getBlockState(top.above()).isAir();
+        boolean belowOccludes = chunk.getBlockState(top.below()).canOcclude();
         SurfaceSmoother.Cell cell = SurfaceSmoother.cellOf(SurfaceSmoother.target(around));
         SmoothColumnRules.Plan plan = SmoothColumnRules.plan(kind, coverIsAir, belowOccludes, surface, cell);
 
@@ -452,7 +470,7 @@ public final class ChunkSmoothing {
         if (!tickBudget.canAfford(cost) || !tickBudget.timeRemains(System.nanoTime())) {
             return false; // this column's WHOLE operation (including a two-write rise+conversion) must wait, never half-applied
         }
-        applySurfacePlan(level, top, layered, plan);
+        applySurfacePlan(level, chunk, top, layered, plan);
         tickBudget.consume(cost);
         progress.surfaceColumn++;
         return true;
@@ -472,25 +490,29 @@ public final class ChunkSmoothing {
         };
     }
 
-    /** Performs exactly {@link #surfaceWriteCost}'s worth of real writes for {@code plan} -- never called unless the whole cost already fits the budget. */
-    private static void applySurfacePlan(LevelAccessor level, BlockPos top, LayeredBlock layered, SmoothColumnRules.Plan plan) {
+    /**
+     * Performs exactly {@link #surfaceWriteCost}'s worth of real writes for {@code plan} -- never
+     * called unless the whole cost already fits the budget. Writes through the already-resolved
+     * {@code chunk} (see {@link #stepSurfaceColumn}'s own note), not back through {@code level}.
+     */
+    private static void applySurfacePlan(ServerLevel level, LevelChunk chunk, BlockPos top, LayeredBlock layered, SmoothColumnRules.Plan plan) {
         switch (plan.outcome()) {
             case RISE, RISE_WITH_GRASS_CONVERSION, RISE_WITH_SNOW_CONVERSION -> {
                 // The surface rises into the air above: add a layered block there.
-                set(level, top.above(), partial(layered, plan.layers(), Anchor.FLOOR));
+                setViaChunk(level, chunk, top.above(), partial(layered, plan.layers(), Anchor.FLOOR));
                 if (plan.outcome() == SmoothColumnRules.Outcome.RISE_WITH_GRASS_CONVERSION) {
-                    set(level, top, Blocks.DIRT.defaultBlockState()); // a covered grass top turns to dirt
+                    setViaChunk(level, chunk, top, Blocks.DIRT.defaultBlockState()); // a covered grass top turns to dirt
                 } else if (plan.outcome() == SmoothColumnRules.Outcome.RISE_WITH_SNOW_CONVERSION) {
                     // Unlike every other natural ground top, a thin vanilla snow layer is not already a
                     // full cube — it can be as little as one of eight layers. The new partial cell rising
                     // above it needs genuinely full support, so the snow itself becomes a full layered-snow
                     // block first; leaving it as-is would float the new cell above whatever fraction of the
                     // block it filled.
-                    set(level, top, partial(layered, LayerMath.MAX_LAYERS, Anchor.FLOOR));
+                    setViaChunk(level, chunk, top, partial(layered, LayerMath.MAX_LAYERS, Anchor.FLOOR));
                 }
             }
-            case DROP_TO_EMPTY -> set(level, top, Blocks.AIR.defaultBlockState()); // blocks above it are air
-            case DROP_TO_PARTIAL -> set(level, top, partial(layered, plan.layers(), Anchor.FLOOR));
+            case DROP_TO_EMPTY -> setViaChunk(level, chunk, top, Blocks.AIR.defaultBlockState()); // blocks above it are air
+            case DROP_TO_PARTIAL -> setViaChunk(level, chunk, top, partial(layered, plan.layers(), Anchor.FLOOR));
             case BLOCKED, UNCHANGED -> { /* no writes */ }
         }
     }
@@ -890,5 +912,44 @@ public final class ChunkSmoothing {
      */
     private static void set(LevelAccessor level, BlockPos pos, BlockState state) {
         level.setBlock(pos, state, Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
+    }
+
+    /**
+     * MINECRAFT-630 review (Zippy, comment 58320): a repeat coinstalled playtest, AFTER the
+     * write-count/time budget fix, measured the Sable tick-time stall again -- worse, not better
+     * (mean/p99/max all roughly doubled) -- with every sample again joining {@code
+     * applySurfacePlan} to Sable's own {@code LevelAccelerator.grabChunkFast}. Throttling HOW MANY
+     * writes happen per tick does not reduce how expensive each individual write already is; the
+     * actual ask is to avoid the chunk-(re)acquisition that write triggers in the first place.
+     *
+     * <p>{@code Level.setBlock(pos, state, flags)} -- what {@link #set} above (still used for the
+     * halo/interior pass, unaffected by this review) delegates to -- independently resolves this
+     * same chunk itself via its own {@code getChunkAt(pos)} before ever touching {@code
+     * LevelChunk.setBlockState}, confirmed against the exact bytecode. For the surface pass, where
+     * {@link #stepSurfaceColumn} (one call per call to {@link #continueChunk}) already resolved
+     * this exact chunk once, every one of THOSE later per-column writes re-resolving it AGAIN is a
+     * separate opportunity for whatever Sable's accelerator wraps around that resolution to run
+     * again. This writes directly against the already-resolved {@code chunk} instead -- {@code
+     * LevelChunk.setBlockState} itself, then {@code Level.markAndNotifyBlock} (public, the exact
+     * same call {@code Level.setBlock} makes right after its own chunk lookup) for client sync and
+     * lighting, replicating {@code Level.setBlock}'s own behaviour exactly MINUS that one
+     * redundant lookup. {@code isMoving=false} matches this call's flags, which (like {@link
+     * #set}) never include {@code UPDATE_MOVE_BY_PISTON}.
+     *
+     * <p>This is a genuine, measurable reduction in how many times the surface pass re-resolves
+     * its own chunk per write (from this call's own lookup plus whatever {@code markAndNotifyBlock}
+     * itself still does internally for this same position, down to just the latter) -- it is NOT
+     * proven to be sufficient on its own: Sable's own source is not available here to confirm
+     * exactly where {@code grabChunkFast} is actually invoked from, so whether this alone resolves
+     * the measured stall needs a matching Zippy rerun to confirm, same as every other fix in this
+     * review chain.
+     */
+    private static void setViaChunk(ServerLevel level, LevelChunk chunk, BlockPos pos, BlockState newState) {
+        BlockState oldState = chunk.setBlockState(pos, newState, false);
+        if (oldState == null) {
+            return; // same early-exit Level.setBlock itself has, e.g. a position outside this chunk's loaded section range
+        }
+        BlockState confirmedNewState = chunk.getBlockState(pos);
+        level.markAndNotifyBlock(pos, chunk, oldState, confirmedNewState, Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE, 512);
     }
 }

@@ -178,11 +178,13 @@ public final class ChunkSmoothing {
 
     /**
      * This level's remaining surface-write allotment for the CURRENT tick, shared across every
-     * chunk's own {@link #continueChunk} call within it; reset by {@link #beginTick}. The actual
-     * mutable instance every chunk drained this tick charges -- see {@link TickWriteBudget}'s own
-     * doc for why it is its own stateful class rather than a bare counter.
+     * chunk's own {@link #continueChunk} call within it; reset by {@link #beginTick}. {@link
+     * TickBudgetRegistry} is the actual reset-once-per-key-per-tick/shared-instance-lookup seam
+     * both this and {@link #continueChunk} delegate to -- pure and generic specifically so a fast
+     * test can drive this EXACT seam (not a reimplementation of it) with a plain stand-in key.
      */
-    private static final Map<ServerLevel, TickWriteBudget> SURFACE_WRITE_BUDGET_THIS_TICK = new ConcurrentHashMap<>();
+    private static final TickBudgetRegistry<ServerLevel> SURFACE_WRITE_BUDGET_THIS_TICK =
+            new TickBudgetRegistry<>(TICK_SURFACE_WRITE_BUDGET, TICK_SURFACE_TIME_BUDGET_NANOS);
 
     /**
      * Resets this level's shared surface-write budget for a new tick. {@link
@@ -191,8 +193,7 @@ public final class ChunkSmoothing {
      * each getting their own independent {@link #TICK_SURFACE_WRITE_BUDGET}.
      */
     static void beginTick(ServerLevel level) {
-        SURFACE_WRITE_BUDGET_THIS_TICK.computeIfAbsent(level, l -> new TickWriteBudget(TICK_SURFACE_WRITE_BUDGET))
-                .reset(TICK_SURFACE_WRITE_BUDGET, System.nanoTime(), TICK_SURFACE_TIME_BUDGET_NANOS);
+        SURFACE_WRITE_BUDGET_THIS_TICK.beginTick(level, System.nanoTime());
     }
 
     /** Per-level, per-chunk smoothing progress, surviving across multiple {@link #smooth} calls. */
@@ -248,7 +249,7 @@ public final class ChunkSmoothing {
     /** Clears a level's in-progress smoothing work, e.g. on level unload. */
     static void forgetLevel(ServerLevel level) {
         CHUNK_PROGRESS.remove(level);
-        SURFACE_WRITE_BUDGET_THIS_TICK.remove(level);
+        SURFACE_WRITE_BUDGET_THIS_TICK.forget(level);
     }
 
     /** @return whether this chunk's smoothing is now fully done; {@code false} means the caller must call back in later. */
@@ -389,7 +390,7 @@ public final class ChunkSmoothing {
         if (loadedChunkOrNull(level, pos.x, pos.z) == null) {
             return; // not currently FULL -- defer this chunk's whole resumption to a later tick, untouched
         }
-        TickWriteBudget tickBudget = SURFACE_WRITE_BUDGET_THIS_TICK.computeIfAbsent(level, l -> new TickWriteBudget(TICK_SURFACE_WRITE_BUDGET));
+        TickWriteBudget tickBudget = SURFACE_WRITE_BUDGET_THIS_TICK.forKey(level);
         for (int step = 0; step < CHUNK_STEP_BUDGET && !progress.done(); step++) {
             if (!progress.surfaceDone()) {
                 if (!stepSurfaceColumn(level, pos, progress, tickBudget)) {

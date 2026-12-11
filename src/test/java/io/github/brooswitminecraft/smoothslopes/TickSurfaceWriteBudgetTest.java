@@ -268,22 +268,37 @@ class TickSurfaceWriteBudgetTest {
      * #advanceChunkWithTimeCeiling} already model for {@code ChunkSmoothing.continueChunk}'s own
      * real cursor-resumption contract (not a boot -- {@code SmoothSlopesListener} itself has no
      * Minecraft types and is the actual class {@code onLevelTick} runs).
+     *
+     * <p>MINECRAFT-630 review (Wroos Bit, comment 58309): a first attempt at this still
+     * manually constructed and reset a single {@code TickWriteBudget} directly, bypassing the
+     * production reset/lookup seam ({@code ChunkSmoothing.beginTick}/{@code continueChunk}'s own
+     * {@link TickBudgetRegistry} calls) entirely -- it would have stayed green even if production
+     * stopped resetting once per tick, reset once per CHUNK instead, or swapped instances. This
+     * now drives the REAL {@link TickBudgetRegistry} too, with a plain {@code String} standing in
+     * for the {@code ServerLevel} key {@code ChunkSmoothing} actually uses: {@code
+     * registry.beginTick(key, now)} mirrors {@code ChunkSmoothing.beginTick}'s own single call,
+     * once per tick; {@code registry.forKey(key)} mirrors {@code continueChunk}'s own lookup,
+     * once per chunk -- so this test can ONLY pass if that lookup keeps returning the SAME
+     * instance {@code beginTick} just reset, exactly like production depends on.
      */
     @Test
     void theSharedLevelBudgetGivesTheLivelockExemptionToOnlyTheFirstColumnAcrossEveryChunkDrainedThatTick() {
-        TickWriteBudget budget = new TickWriteBudget(TICK_SURFACE_WRITE_BUDGET);
+        TickBudgetRegistry<String> registry = new TickBudgetRegistry<>(TICK_SURFACE_WRITE_BUDGET, 2_000_000L);
+        String level = "the one level this test's chunks belong to"; // stands in for ChunkSmoothing's own ServerLevel key
         FakeQueuedChunk chunkA = new FakeQueuedChunk(uniformChunk(5, 1));
         FakeQueuedChunk chunkB = new FakeQueuedChunk(uniformChunk(5, 1));
         Deque<FakeQueuedChunk> queue = new ArrayDeque<>(List.of(chunkA, chunkB));
 
         long tickStart = 1_000_000_000L;
         long alreadyLateNow = tickStart + 3_000_000L; // past the 2ms ceiling before this tick's own work even starts
-        budget.reset(TICK_SURFACE_WRITE_BUDGET, tickStart, 2_000_000L);
+        registry.beginTick(level, tickStart); // exactly ChunkSmoothing.beginTick's own one call, once per tick
 
         List<FakeQueuedChunk> deferred = new ArrayList<>();
         int processed = SmoothSlopesListener.drainWithDeferredResume(queue, 16, 64, always -> true,
                 chunk -> {
-                    chunk.cursor = advanceChunkWithTimeCeiling(chunk.cursor, chunk.columnCosts, budget, alreadyLateNow);
+                    // exactly continueChunk's own lookup, once per chunk drained this tick
+                    TickWriteBudget tickBudget = registry.forKey(level);
+                    chunk.cursor = advanceChunkWithTimeCeiling(chunk.cursor, chunk.columnCosts, tickBudget, alreadyLateNow);
                     return chunk.cursor >= chunk.columnCosts.length; // "done" (fully processed), per ChunkSmoothing.smooth's own contract
                 },
                 deferred::add);
@@ -296,22 +311,24 @@ class TickSurfaceWriteBudgetTest {
         assertEquals(List.of(), deferred, "neither chunk was genuinely unloaded -- both stay on the active queue, never event-parked");
 
         // Keep draining through more persistently-busy ticks (same pathological "always already
-        // late" now, a fresh exemption only at the very start of each tick) until both chunks
-        // genuinely finish, proving the strict one-column-per-tick constraint still terminates
-        // through the real production queue, never stalling either chunk forever.
+        // late" now, a fresh exemption only at the very start of each tick, via the SAME registry
+        // and key) until both chunks genuinely finish, proving the strict one-column-per-tick
+        // constraint still terminates through the real production reset/lookup seam, never
+        // stalling either chunk forever.
         int ticks = 1;
         while (!queue.isEmpty()) {
             tickStart += 50_000_000L;
-            budget.reset(TICK_SURFACE_WRITE_BUDGET, tickStart, 2_000_000L);
+            registry.beginTick(level, tickStart);
             long thisTickAlreadyLateNow = tickStart + 3_000_000L;
             SmoothSlopesListener.drainWithDeferredResume(queue, 16, 64, always -> true,
                     chunk -> {
-                        chunk.cursor = advanceChunkWithTimeCeiling(chunk.cursor, chunk.columnCosts, budget, thisTickAlreadyLateNow);
+                        TickWriteBudget tickBudget = registry.forKey(level);
+                        chunk.cursor = advanceChunkWithTimeCeiling(chunk.cursor, chunk.columnCosts, tickBudget, thisTickAlreadyLateNow);
                         return chunk.cursor >= chunk.columnCosts.length;
                     },
                     deferred::add);
             ticks++;
-            assertTrue(ticks <= 1000, "must actually terminate through the real production queue, never livelock either chunk");
+            assertTrue(ticks <= 1000, "must actually terminate through the real production reset/lookup seam, never livelock either chunk");
         }
         assertEquals(chunkA.columnCosts.length, chunkA.cursor, "chunk A's own surface pass eventually finishes completely");
         assertEquals(chunkB.columnCosts.length, chunkB.cursor, "chunk B's own surface pass eventually finishes completely too, never starved forever");

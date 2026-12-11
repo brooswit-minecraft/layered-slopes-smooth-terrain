@@ -41,3 +41,10 @@ bump: minor
   to seed both the surface target heights and the halo scan's own starting depth) -- now resolved
   the same race-proof way, falling back to the nearest already-known interior column's height when
   a neighbour isn't loaded, same as before.
+- Fixed: the non-forcing chunk lookup itself (`loadedChunkOrNull`) could still synchronously block
+  on an ALREADY in-flight load it never requested -- `load=false` only skips adding a new ticket,
+  it does not skip waiting on a load ticketed by something else (a nearby player, or Sable's own
+  plot-chunk bookkeeping). Every halo/border read, and the structure-bounds lookup that used a
+  separate `hasChunk`-then-forcing-`getChunk` pair of its own, now resolve through a genuinely
+  non-waiting lookup that reads a chunk's own already-completed load future without ever blocking
+  on it, and without returning a chunk that is still mid-load.

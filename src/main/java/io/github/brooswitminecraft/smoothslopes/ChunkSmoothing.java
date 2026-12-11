@@ -15,6 +15,8 @@ import io.github.brooswitminecraft.smoothslopes.UndergroundTransitionScan.Transi
 import it.unimi.dsi.fastutil.longs.LongSet;
 
 import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.ChunkHolder;
+import net.minecraft.server.level.ChunkResult;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.world.level.BlockGetter;
@@ -24,7 +26,7 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
-import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraft.world.level.levelgen.structure.Structure;
@@ -499,15 +501,39 @@ public final class ChunkSmoothing {
 
     /**
      * The chunk at {@code (chunkX, chunkZ)} if, and only if, it is ALREADY loaded right now --
-     * never forces a load, unlike {@code level.getBlockState}/{@code level.getChunk(x, z)}'s own
-     * convenience paths. Reading block state off the returned reference directly, rather than
-     * going back through the level for each read, is what makes that read race-proof: there is no
-     * separate "is it loaded" step for anything to happen in between. Package-private (not
-     * {@code private}) specifically so {@link CoinstalledGameTests} can call this exact method
-     * directly as a production-path regression -- see its own class doc.
+     * never forces a load, and never WAITS for one already in flight, unlike
+     * {@code level.getBlockState}/{@code level.getChunk(x, z)}/{@code level.getChunk(x, z,
+     * status, false)}'s own convenience paths.
+     *
+     * <p>MINECRAFT-630 review (showstopper): {@code level.getChunk(x, z, ChunkStatus.FULL, false)}
+     * -- what this method used to delegate to -- only skips ADDING a new ticket when
+     * {@code load} is {@code false}; it still unconditionally calls
+     * {@code CompletableFuture.join()} (via {@code MainThreadExecutor.managedBlock}) on that
+     * status's future, so if the chunk is already ticketed and loading for some OTHER reason (an
+     * existing ticket from a nearby player, or from Sable's own plot-chunk bookkeeping), this
+     * still synchronously blocks the calling thread until that in-flight load reaches {@code
+     * FULL} -- confirmed against the exact installed NeoForge bytecode. {@code
+     * ServerChunkCache.getChunkNow} has no such wait (confirmed the same way: no {@code join}/
+     * {@code managedBlock} in its bytecode at all), but it has its OWN hazard: it can return a
+     * {@code ChunkHolder}'s {@code currentlyLoading} chunk, which has not actually finished
+     * reaching {@code FULL} yet. Going straight to the holder's own {@link
+     * ChunkHolder#getFullChunkFuture()} and reading it with {@code CompletableFuture.getNow}
+     * (which, unlike {@code join}, returns immediately with a default instead of waiting) avoids
+     * both: no wait, ever, AND the only non-null result is one that future has ACTUALLY completed
+     * with -- the real, fully-ready chunk, never the in-progress placeholder. Reading block state
+     * off the returned reference directly, rather than going back through the level for each
+     * read, is what makes that read race-proof: there is no separate "is it loaded" step for
+     * anything to happen in between. Package-private (not {@code private}) specifically so
+     * {@link CoinstalledGameTests} can call this exact method directly as a production-path
+     * regression -- see its own class doc.
      */
     static ChunkAccess loadedChunkOrNull(ServerLevel level, int chunkX, int chunkZ) {
-        return level.getChunk(chunkX, chunkZ, ChunkStatus.FULL, false);
+        ChunkHolder holder = level.getChunkSource().chunkMap.getVisibleChunkIfPresent(ChunkPos.asLong(chunkX, chunkZ));
+        if (holder == null) {
+            return null;
+        }
+        ChunkResult<LevelChunk> result = holder.getFullChunkFuture().getNow(ChunkHolder.UNLOADED_LEVEL_CHUNK);
+        return result.orElse(null);
     }
 
     /**
@@ -546,15 +572,22 @@ public final class ChunkSmoothing {
     /**
      * Bounding boxes of every structure touching this chunk: ones that start here (always resolvable,
      * no lookup needed), plus ones that merely reference this chunk, resolved from the chunk that
-     * actually started them when that chunk is loaded ({@code hasChunk} is checked before every
-     * {@code getChunk}). The fail-closed policy for an unresolved reference lives in
-     * {@link StructureProtection}, which this only feeds.
+     * actually started them when that chunk is loaded. The fail-closed policy for an unresolved
+     * reference lives in {@link StructureProtection}, which this only feeds.
+     *
+     * <p>MINECRAFT-630 review: this used to check {@code hasChunk} and then separately call
+     * {@code level.getChunk(x, z)} (the two-arg overload, which -- unlike the four-arg one this
+     * class's own {@link #loadedChunkOrNull} uses -- defaults {@code requireChunk} to {@code
+     * true}, forcing a load outright if the gap between the two calls ever let the chunk unload).
+     * Both the chunk itself and every referenced chunk now resolve through {@link
+     * #loadedChunkOrNull}'s own non-waiting, non-forcing lookup instead, read directly off that
+     * same reference.
      */
-    private static Optional<List<StructureBounds>> structureBoundsNear(LevelAccessor level, int chunkX, int chunkZ) {
-        if (!level.hasChunk(chunkX, chunkZ)) {
+    private static Optional<List<StructureBounds>> structureBoundsNear(ServerLevel level, int chunkX, int chunkZ) {
+        ChunkAccess chunk = loadedChunkOrNull(level, chunkX, chunkZ);
+        if (chunk == null) {
             return Optional.of(List.of());
         }
-        ChunkAccess chunk = level.getChunk(chunkX, chunkZ);
         List<StructureBounds> localStarts = new ArrayList<>();
         for (StructureStart start : chunk.getAllStarts().values()) {
             localStarts.addAll(boundsOf(start));
@@ -564,10 +597,11 @@ public final class ChunkSmoothing {
             for (long packed : entry.getValue()) {
                 int ox = ChunkPos.getX(packed);
                 int oz = ChunkPos.getZ(packed);
-                if (!level.hasChunk(ox, oz)) {
+                ChunkAccess refChunk = loadedChunkOrNull(level, ox, oz);
+                if (refChunk == null) {
                     referencedStarts.add(StructureProtection.ReferenceLookup.unresolved());
                 } else {
-                    StructureStart start = level.getChunk(ox, oz).getStartForStructure(entry.getKey());
+                    StructureStart start = refChunk.getStartForStructure(entry.getKey());
                     referencedStarts.add(StructureProtection.ReferenceLookup.resolved(boundsOf(start)));
                 }
             }

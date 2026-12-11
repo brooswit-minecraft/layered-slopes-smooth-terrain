@@ -50,8 +50,11 @@ bump: minor
   on it, and without returning a chunk that is still mid-load.
 - Fixed: that same non-waiting lookup could still throw if the chunk's own load future completed
   exceptionally or was cancelled, escaping into an unrelated tick instead of being treated as
-  unavailable the same as an incomplete one. Fixed: a chunk's own structure data not being ready
-  yet was previously treated the same as "this chunk merely has no structures," letting
-  smoothing's own natural-height reads fall back to a force/wait-capable path anyway -- it is now
-  its own outcome, distinct from both "ready" and "a referenced structure could never be
-  resolved, protect this chunk forever," that simply retries the whole chunk on a later tick.
+  unavailable the same as an incomplete one.
+- Fixed: a chunk's own structure data not being visible yet through the non-waiting lookup was
+  silently treated the same as "this chunk merely has no structures," rather than as a gap that
+  could hide a real structure start. The chunk currently being smoothed is always resolved
+  directly instead now (never through the non-waiting lookup) for both its structure data and its
+  own natural heights: forcing a read of a chunk whose own load this very step was already
+  triggered by can never cascade into loading or generating anything else, unlike forcing a
+  neighbour -- the actual risk the non-waiting lookup exists for.

@@ -32,3 +32,8 @@ bump: minor
   new layered cell, then the dirt/snow conversion underneath), so the promised 16-write cap was
   not an actual limit on real writes. A column whose own whole operation doesn't fit what remains
   this tick is deferred entirely intact (nothing written, cursor unchanged), never half-applied.
+- Fixed: a resumed halo-column read could still force a synchronous chunk load even right after
+  confirming the chunk was loaded, because the check (`hasChunk`) and the read (`getBlockState`)
+  were two separate calls with a gap between them. Every halo column, border or interior, now
+  resolves its own chunk fresh each step via a single non-forcing lookup and reads block state
+  directly off that same reference, so a check can never go stale before the read it gates.

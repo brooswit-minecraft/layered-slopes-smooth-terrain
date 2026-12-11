@@ -23,6 +23,7 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraft.world.level.levelgen.structure.Structure;
@@ -197,11 +198,12 @@ public final class ChunkSmoothing {
         int surfaceColumn;
 
         // Halo-scan cursor (phase A): haloColumn in [0, HALO_COLUMNS]; haloColumn == HALO_COLUMNS means phase A is done.
-        // haloScan is null exactly when haloColumn's own scan has not started yet; haloColumnIsBorder
-        // says whether it needs a stillLoaded recheck every step (see HaloColumnScan's own class doc).
+        // haloScan is null exactly when haloColumn's own scan has not started yet. Every column's
+        // own chunk is re-resolved fresh each step via loadedChunkOrNull -- no border/interior
+        // distinction kept here any more (MINECRAFT-630 review: that distinction is what let an
+        // interior column skip the stillLoaded recheck it also needs).
         int haloColumn;
         HaloColumnScan.State haloScan;
-        boolean haloColumnIsBorder;
 
         // Interior-smoothing cursor (phase B, only advances once phase A is fully done): interiorColumn
         // in [0, CHUNK_COLUMNS]; transitionIndex is this column's own next transition to smooth.
@@ -432,14 +434,27 @@ public final class ChunkSmoothing {
      * One halo-scan step, at Y granularity, driving {@link HaloColumnScan} with Minecraft reads.
      * {@code haloColumn} is {@code hx * HALO_SIZE + hz}, with {@code hx}/{@code hz} the same
      * {@code dx + 1}/{@code dz + 1} offset-by-one indexing {@link #startChunk}'s own
-     * {@code natural} array uses. A column not yet started either skips immediately (a border
-     * column whose neighbour chunk isn't loaded right now -- an unloaded neighbour contributes no
-     * transitions at all, {@link CaveTransitionMath}'s own {@code neighborOrDefault} already treats
-     * a missing transition as a no-op) or has its scan state initialised, both counting as this
-     * step. A column already in progress gets {@code stillLoaded} re-checked (border columns only
-     * -- an interior column is always part of the chunk being smoothed, so it's trivially always
-     * loaded) BEFORE {@link HaloColumnScan#step} ever touches a block, every single step, not just
-     * when the scan started -- the neighbour may have unloaded on an earlier tick since.
+     * {@code natural} array uses. A column not yet started either skips immediately (its chunk
+     * isn't loaded right now -- an unloaded neighbour contributes no transitions at all, {@link
+     * CaveTransitionMath}'s own {@code neighborOrDefault} already treats a missing transition as a
+     * no-op) or has its scan state initialised, both counting as this step. A column already in
+     * progress gets its own chunk re-resolved -- every single step, not just when the scan started
+     * -- BEFORE {@link HaloColumnScan#step} ever touches a block, since it (or, now, ANY halo
+     * column's chunk, not just a border one -- see below) may have unloaded on an earlier tick
+     * since.
+     *
+     * <p>MINECRAFT-630 review (showstopper): checking {@code level.hasChunk(...)} and THEN calling
+     * {@code level.getBlockState(pos)} as two separate calls leaves a gap -- live JFR evidence
+     * showed a synchronous stall at exactly {@code stepHaloColumn -> Level.getBlockState ->
+     * ServerChunkCache.getChunk}, meaning {@code getBlockState}'s own internal chunk resolution can
+     * still force a load even right after {@code hasChunk} said yes (its force-capable path doesn't
+     * know or care that a caller already checked). {@link #loadedChunkOrNull} makes check-and-read
+     * the SAME operation on the SAME already-resolved {@link ChunkAccess} reference -- reading
+     * directly off it (never back through the level) cannot itself trigger any further loading, no
+     * matter what happened a moment before. Previously only a border column ever re-checked at all
+     * (an interior column was assumed "trivially always loaded" since it's the chunk being
+     * smoothed); that assumption is dropped here too, so every halo column, border or interior,
+     * resolves its own chunk fresh, this same race-proof way, every step.
      */
     private static void stepHaloColumn(ServerLevel level, ChunkPos pos, ChunkProgress progress) {
         int hx = progress.haloColumn / HALO_SIZE;
@@ -448,23 +463,21 @@ public final class ChunkSmoothing {
         int dz = hz - 1;
         int x = pos.getMinBlockX() + dx;
         int z = pos.getMinBlockZ() + dz;
+        ChunkAccess chunk = loadedChunkOrNull(level, x >> 4, z >> 4);
 
         if (progress.haloScan == null) {
-            boolean interior = dx >= 0 && dx <= 15 && dz >= 0 && dz <= 15;
-            if (!interior && !level.hasChunk(x >> 4, z >> 4)) {
+            if (chunk == null) {
                 progress.halo[hx][hz] = List.of();
                 progress.haloColumn++;
                 return;
             }
-            progress.haloColumnIsBorder = !interior;
             progress.haloScan = HaloColumnScan.start(progress.natural[hx][hz] - 2, level.getMinBuildHeight());
             return;
         }
 
-        boolean stillLoaded = !progress.haloColumnIsBorder || level.hasChunk(x >> 4, z >> 4);
         BlockPos.MutableBlockPos probe = new BlockPos.MutableBlockPos(x, progress.haloScan.y(), z);
-        HaloColumnScan.StepOutcome outcome = HaloColumnScan.step(progress.haloScan, stillLoaded,
-                yy -> isSolidGround(level.getBlockState(probe.setY(yy))));
+        HaloColumnScan.StepOutcome outcome = HaloColumnScan.step(progress.haloScan, chunk != null,
+                yy -> isSolidGround(chunk.getBlockState(probe.setY(yy))));
         if (outcome.finished() != null) {
             progress.halo[hx][hz] = outcome.finished();
             progress.haloScan = null;
@@ -472,6 +485,17 @@ public final class ChunkSmoothing {
         } else {
             progress.haloScan = outcome.next();
         }
+    }
+
+    /**
+     * The chunk at {@code (chunkX, chunkZ)} if, and only if, it is ALREADY loaded right now --
+     * never forces a load, unlike {@code level.getBlockState}/{@code level.getChunk(x, z)}'s own
+     * convenience paths. Reading block state off the returned reference directly, rather than
+     * going back through the level for each read, is what makes that read race-proof: there is no
+     * separate "is it loaded" step for anything to happen in between.
+     */
+    private static ChunkAccess loadedChunkOrNull(ServerLevel level, int chunkX, int chunkZ) {
+        return level.getChunk(chunkX, chunkZ, ChunkStatus.FULL, false);
     }
 
     /**

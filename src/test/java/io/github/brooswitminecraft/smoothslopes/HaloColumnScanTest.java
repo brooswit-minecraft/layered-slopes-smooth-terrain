@@ -21,6 +21,16 @@ import io.github.brooswitminecraft.smoothslopes.UndergroundTransitionScan.Transi
  * server-level chunk load. These tests pin down that {@link HaloColumnScan#step} re-checks
  * {@code stillLoaded} on every call, never touches {@code solidAt} when it's false, and that the
  * rest of a chunk's work still eventually finishes around an abandoned column.
+ *
+ * <p>MINECRAFT-630 review (follow-up showstopper): {@code ChunkSmoothing.stepHaloColumn} used to
+ * special-case an INTERIOR column (the chunk actually being smoothed) as "trivially always
+ * loaded," skipping the recheck entirely for it -- live JFR evidence showed a synchronous stall
+ * reached from exactly that call site. {@link HaloColumnScan} itself makes no such distinction at
+ * all: {@link #everyColumnMustRecheckStillLoadedNoMatterHowItWasLoadedBefore} pins down that its
+ * API gives a caller no way to skip the recheck for ANY column, border or interior -- the fix is
+ * in {@code ChunkSmoothing}'s own call site (it must compute {@code stillLoaded} fresh every step
+ * for every column now, not just border ones), but this is the structural guarantee that
+ * regression can't quietly come back through this class.
  */
 class HaloColumnScanTest {
     @Test
@@ -64,6 +74,27 @@ class HaloColumnScanTest {
         State otherColumn = HaloColumnScan.start(20, 0);
         List<Transition> otherResult = runToCompletion(otherColumn, always -> true, y -> y == 3);
         assertFalse(otherResult.isEmpty(), "an unrelated column's own work is unaffected by another column's abandonment");
+    }
+
+    @Test
+    void everyColumnMustRecheckStillLoadedNoMatterHowItWasLoadedBefore() {
+        // Models what used to be the "interior" case: the column's own chunk is the one actually
+        // being smoothed, loaded for every earlier step -- then, on a later step (still the same
+        // column, same State instance, nothing about it marked "border" anywhere in this API),
+        // its chunk is gone. There is no parameter, flag, or overload here that lets a caller skip
+        // passing a freshly-computed stillLoaded for this step; the only way to get a no-op
+        // abandonment instead of a read is to pass false, exactly like any other column.
+        State state = HaloColumnScan.start(10, 0);
+        for (int i = 0; i < 3; i++) {
+            StepOutcome outcome = HaloColumnScan.step(state, true, y -> true);
+            assertNull(outcome.finished(), "must not finish yet");
+            state = outcome.next();
+        }
+        StepOutcome afterItsOwnChunkUnloaded = HaloColumnScan.step(state, false, y -> {
+            fail("must never read a block once stillLoaded is false, regardless of border/interior history");
+            return true;
+        });
+        assertEquals(List.of(), afterItsOwnChunkUnloaded.finished());
     }
 
     private static List<Transition> runToCompletion(State state, java.util.function.Predicate<Void> alwaysLoaded,

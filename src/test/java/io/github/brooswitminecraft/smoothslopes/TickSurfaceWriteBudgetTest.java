@@ -148,4 +148,59 @@ class TickSurfaceWriteBudgetTest {
         }
         return true;
     }
+
+    /**
+     * MINECRAFT-630 review (Zippy, comments 58273/58275): a real coinstalled playtest showed the
+     * write-COUNT cap alone is not a truthful time bound when a coinstalled mod makes each real
+     * write far more expensive than assumed. {@link TickWriteBudget#timeRemains} adds a genuine
+     * wall-clock ceiling on top of the existing count; these pin down that it actually defers
+     * further columns once elapsed (even with count still remaining) and that a column deferred
+     * for running out of TIME still eventually resumes and completes on a later tick, the same
+     * guarantee {@link #everyChunksSurfacePassEventuallyFinishesAcrossEnoughTicksIncludingTwoWriteColumns}
+     * already pins down for running out of count.
+     */
+    private static int advanceChunkWithTimeCeiling(int cursor, int[] columnCosts, TickWriteBudget budget, long nowNanos) {
+        while (cursor < columnCosts.length) {
+            int cost = columnCosts[cursor];
+            if (!budget.canAfford(cost) || !budget.timeRemains(nowNanos)) {
+                break; // defer this column (and the rest of this chunk, this tick) intact
+            }
+            budget.consume(cost);
+            cursor++;
+        }
+        return cursor;
+    }
+
+    @Test
+    void aTimeCeilingDefersFurtherColumnsEvenWithWriteBudgetStillRemaining() {
+        TickWriteBudget budget = new TickWriteBudget(TICK_SURFACE_WRITE_BUDGET);
+        long tickStart = 1_000_000_000L;
+        budget.reset(TICK_SURFACE_WRITE_BUDGET, tickStart, 2_000_000L); // 2ms ceiling
+
+        // Plenty of write budget left (16), but "now" is already past the 2ms ceiling -- as if a
+        // coinstalled mod's write hook made the FIRST couple of writes alone take this long.
+        long now = tickStart + 3_000_000L;
+        int cursor = advanceChunkWithTimeCeiling(0, uniformChunk(256, 1), budget, now);
+
+        assertEquals(0, cursor, "must not process even one column once the time ceiling has elapsed");
+        assertEquals(TICK_SURFACE_WRITE_BUDGET, budget.remaining(), "the unused write budget must not be touched either");
+    }
+
+    @Test
+    void aColumnDeferredForRunningOutOfTimeEventuallyResumesAndCompletesOnALaterTick() {
+        TickWriteBudget budget = new TickWriteBudget(TICK_SURFACE_WRITE_BUDGET);
+        int[] columnCosts = uniformChunk(5, 1);
+        long tickStart = 1_000_000_000L;
+
+        // This tick's time ceiling elapses immediately -- nothing processed, same as above.
+        budget.reset(TICK_SURFACE_WRITE_BUDGET, tickStart, 2_000_000L);
+        int cursor = advanceChunkWithTimeCeiling(0, columnCosts, budget, tickStart + 3_000_000L);
+        assertEquals(0, cursor, "deferred entirely by the elapsed time ceiling");
+
+        // A later tick: fresh budget, fresh ceiling, "now" is well within it this time.
+        budget.reset(TICK_SURFACE_WRITE_BUDGET, tickStart + 1_000_000_000L, 2_000_000L);
+        cursor = advanceChunkWithTimeCeiling(cursor, columnCosts, budget, tickStart + 1_000_000_000L + 100L);
+
+        assertEquals(columnCosts.length, cursor, "the whole chunk's surface pass must eventually finish once time allows");
+    }
 }

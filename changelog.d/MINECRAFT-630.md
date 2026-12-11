@@ -79,3 +79,10 @@ bump: minor
   ready, the same gap already closed for every neighbour read. The chunk is now re-confirmed ready
   every time its own resumption continues; if it is not, that tick's resumption is deferred
   entirely (nothing read, nothing written) rather than risking the same force/wait-capable path.
+- Fixed: the surface pass's shared per-tick write-count cap assumed every real write costs about
+  the same, which is not true with some other coinstalled mods' own write hooks (observed with
+  Sable) -- a write-count cap alone is not a truthful bound on processing TIME when an individual
+  write can cost far more than assumed. A genuine wall-clock ceiling now applies alongside the
+  existing count: once elapsed, further surface writes for that tick stop regardless of how much
+  write-count technically remains, and resume on a later tick exactly like running out of count
+  already does.

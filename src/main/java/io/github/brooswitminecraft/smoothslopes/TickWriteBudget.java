@@ -15,22 +15,47 @@ package io.github.brooswitminecraft.smoothslopes;
  * instance {@link ChunkSmoothing} mutates in production, kept in its own class specifically so a
  * test can hold and drive the SAME instance (not reimplement its bookkeeping) to exercise the real
  * reset/consume policy without booting.
+ *
+ * <p>MINECRAFT-630 review (Zippy, comments 58273/58275): a fixed WRITE-COUNT cap alone does not
+ * truthfully bound processing TIME -- the ticket's own original requirement -- when a coinstalled
+ * mod's write hook (confirmed live: Sable's {@code LevelAccelerator.grabChunkFast} sampled
+ * alongside {@code ChunkSmoothing.applySurfacePlan} in 13 server samples of a stalled tick) makes
+ * each real {@code setBlock} far more expensive than assumed. {@link #timeRemains} adds a genuine
+ * wall-clock ceiling alongside the existing count: once it elapses, no matter how much count
+ * remains, further writes stop for this tick and resume on a later one -- the one thing that stays
+ * true regardless of how expensive any given write turns out to be.
  */
 final class TickWriteBudget {
     private int remaining;
+    private long deadlineNanos = Long.MAX_VALUE;
 
     TickWriteBudget(int total) {
         this.remaining = total;
     }
 
-    /** Resets this budget to {@code total} for a new tick, discarding whatever was left of the previous one. */
+    /** Resets this budget to {@code total} for a new tick, discarding whatever was left of the previous one, with no time ceiling. */
     void reset(int total) {
         this.remaining = total;
+        this.deadlineNanos = Long.MAX_VALUE;
+    }
+
+    /**
+     * Resets this budget to {@code total}, AND to a wall-clock ceiling of {@code nowNanos +
+     * timeBudgetNanos} -- see {@link #timeRemains}.
+     */
+    void reset(int total, long nowNanos, long timeBudgetNanos) {
+        this.remaining = total;
+        this.deadlineNanos = nowNanos + timeBudgetNanos;
     }
 
     /** @return whether a column needing exactly {@code cost} writes can be performed right now without exceeding what remains. */
     boolean canAfford(int cost) {
         return cost <= remaining;
+    }
+
+    /** @return whether {@code nowNanos} is still within this budget's own time ceiling (always true after the no-ceiling {@link #reset(int)}). */
+    boolean timeRemains(long nowNanos) {
+        return nowNanos < deadlineNanos;
     }
 
     /** Charges {@code cost} writes against what remains. Callers must only call this after {@link #canAfford} confirmed it fits. */

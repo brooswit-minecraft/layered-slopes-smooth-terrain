@@ -163,6 +163,20 @@ public final class ChunkSmoothing {
     private static final int TICK_SURFACE_WRITE_BUDGET = 16;
 
     /**
+     * MINECRAFT-630 review (Zippy, comments 58273/58275): the write-COUNT cap above assumed each
+     * real write costs roughly the same -- a matching Sable playtest measured a 9.746s "behind"
+     * warning and a 55.1s capture with a 47.43ms mean / 395.60ms p99 / 483.87ms max sampled tick
+     * time, with server samples joining Sable's own {@code LevelAccelerator.grabChunkFast} to
+     * {@link #applySurfacePlan} -- i.e. {@link #TICK_SURFACE_WRITE_BUDGET}'s 16 writes were NOT a
+     * truthful time bound once a coinstalled mod's write hook is this much more expensive than
+     * assumed. This is a genuine wall-clock ceiling on top of the existing count, picked as a
+     * small, conservative slice of an ordinary 50ms tick: generous enough that it would rarely
+     * bind under the ASSUMED cheap-write cost (16 writes finishing well under 2ms), but a real
+     * backstop against exactly the measured case where it doesn't.
+     */
+    private static final long TICK_SURFACE_TIME_BUDGET_NANOS = 2_000_000L; // 2ms
+
+    /**
      * This level's remaining surface-write allotment for the CURRENT tick, shared across every
      * chunk's own {@link #continueChunk} call within it; reset by {@link #beginTick}. The actual
      * mutable instance every chunk drained this tick charges -- see {@link TickWriteBudget}'s own
@@ -178,7 +192,7 @@ public final class ChunkSmoothing {
      */
     static void beginTick(ServerLevel level) {
         SURFACE_WRITE_BUDGET_THIS_TICK.computeIfAbsent(level, l -> new TickWriteBudget(TICK_SURFACE_WRITE_BUDGET))
-                .reset(TICK_SURFACE_WRITE_BUDGET);
+                .reset(TICK_SURFACE_WRITE_BUDGET, System.nanoTime(), TICK_SURFACE_TIME_BUDGET_NANOS);
     }
 
     /** Per-level, per-chunk smoothing progress, surviving across multiple {@link #smooth} calls. */
@@ -434,7 +448,7 @@ public final class ChunkSmoothing {
         SmoothColumnRules.Plan plan = SmoothColumnRules.plan(kind, coverIsAir, belowOccludes, surface, cell);
 
         int cost = surfaceWriteCost(plan.outcome());
-        if (!tickBudget.canAfford(cost)) {
+        if (!tickBudget.canAfford(cost) || !tickBudget.timeRemains(System.nanoTime())) {
             return false; // this column's WHOLE operation (including a two-write rise+conversion) must wait, never half-applied
         }
         applySurfacePlan(level, top, layered, plan);

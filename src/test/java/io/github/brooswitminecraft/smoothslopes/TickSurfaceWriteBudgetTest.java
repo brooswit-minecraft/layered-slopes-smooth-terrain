@@ -3,7 +3,11 @@ package io.github.brooswitminecraft.smoothslopes;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Deque;
+import java.util.List;
 
 import org.junit.jupiter.api.Test;
 
@@ -236,5 +240,80 @@ class TickSurfaceWriteBudgetTest {
             assertTrue(ticks <= columnCosts.length, "must finish in at most one tick per column -- never loop forever");
         }
         assertEquals(columnCosts.length, ticks, "one column of real progress per tick, no faster and no slower, but never stalled");
+    }
+
+    /** One queued chunk, modelling {@code ChunkSmoothing.ChunkProgress}'s own surface cursor across resumed calls. */
+    private static final class FakeQueuedChunk {
+        final int[] columnCosts;
+        int cursor;
+
+        FakeQueuedChunk(int[] columnCosts) {
+            this.columnCosts = columnCosts;
+        }
+    }
+
+    /**
+     * MINECRAFT-630 review (Wroos Bit, comment 58304 / PR comment 7622526366): {@code
+     * aPersistentlyBusyTickNeverLivelocksAndStillFinishesOneColumnPerTick} above drives only a
+     * single chunk through the test-local {@code advanceChunkWithTimeCeiling} loop directly -- it
+     * never goes through the real production orchestration ({@link
+     * SmoothSlopesListener#drainWithDeferredResume}, the actual queue-draining logic {@code
+     * SmoothSlopesListener.onLevelTick} calls) at all, so it cannot prove the livelock-prevention
+     * exemption is genuinely shared ACROSS every chunk drained in the same tick -- one per LEVEL
+     * per tick, never one per chunk. This drives the REAL {@link SmoothSlopesListener}
+     * queue-draining method, with TWO queued chunks sharing the one REAL {@link TickWriteBudget}
+     * instance, through a run of persistently-busy ticks (modelling the same pathological
+     * always-already-expired "now" as the test above): each tick's own {@code step} function is
+     * the same column-cost-array policy {@link #advanceChunk}/{@link
+     * #advanceChunkWithTimeCeiling} already model for {@code ChunkSmoothing.continueChunk}'s own
+     * real cursor-resumption contract (not a boot -- {@code SmoothSlopesListener} itself has no
+     * Minecraft types and is the actual class {@code onLevelTick} runs).
+     */
+    @Test
+    void theSharedLevelBudgetGivesTheLivelockExemptionToOnlyTheFirstColumnAcrossEveryChunkDrainedThatTick() {
+        TickWriteBudget budget = new TickWriteBudget(TICK_SURFACE_WRITE_BUDGET);
+        FakeQueuedChunk chunkA = new FakeQueuedChunk(uniformChunk(5, 1));
+        FakeQueuedChunk chunkB = new FakeQueuedChunk(uniformChunk(5, 1));
+        Deque<FakeQueuedChunk> queue = new ArrayDeque<>(List.of(chunkA, chunkB));
+
+        long tickStart = 1_000_000_000L;
+        long alreadyLateNow = tickStart + 3_000_000L; // past the 2ms ceiling before this tick's own work even starts
+        budget.reset(TICK_SURFACE_WRITE_BUDGET, tickStart, 2_000_000L);
+
+        List<FakeQueuedChunk> deferred = new ArrayList<>();
+        int processed = SmoothSlopesListener.drainWithDeferredResume(queue, 16, 64, always -> true,
+                chunk -> {
+                    chunk.cursor = advanceChunkWithTimeCeiling(chunk.cursor, chunk.columnCosts, budget, alreadyLateNow);
+                    return chunk.cursor >= chunk.columnCosts.length; // "done" (fully processed), per ChunkSmoothing.smooth's own contract
+                },
+                deferred::add);
+
+        assertEquals(2, processed, "both chunks were drained and attempted this tick (processed counts attempts, not completions)");
+        assertEquals(1, chunkA.cursor, "the level's one exemption let chunk A's first column through");
+        assertEquals(0, chunkB.cursor,
+                "chunk B must NOT get its own separate exemption -- the level's one was already spent on chunk A this same tick");
+        assertEquals(List.of(chunkA, chunkB), new ArrayList<>(queue), "neither chunk is done yet, so both must resume on a later tick");
+        assertEquals(List.of(), deferred, "neither chunk was genuinely unloaded -- both stay on the active queue, never event-parked");
+
+        // Keep draining through more persistently-busy ticks (same pathological "always already
+        // late" now, a fresh exemption only at the very start of each tick) until both chunks
+        // genuinely finish, proving the strict one-column-per-tick constraint still terminates
+        // through the real production queue, never stalling either chunk forever.
+        int ticks = 1;
+        while (!queue.isEmpty()) {
+            tickStart += 50_000_000L;
+            budget.reset(TICK_SURFACE_WRITE_BUDGET, tickStart, 2_000_000L);
+            long thisTickAlreadyLateNow = tickStart + 3_000_000L;
+            SmoothSlopesListener.drainWithDeferredResume(queue, 16, 64, always -> true,
+                    chunk -> {
+                        chunk.cursor = advanceChunkWithTimeCeiling(chunk.cursor, chunk.columnCosts, budget, thisTickAlreadyLateNow);
+                        return chunk.cursor >= chunk.columnCosts.length;
+                    },
+                    deferred::add);
+            ticks++;
+            assertTrue(ticks <= 1000, "must actually terminate through the real production queue, never livelock either chunk");
+        }
+        assertEquals(chunkA.columnCosts.length, chunkA.cursor, "chunk A's own surface pass eventually finishes completely");
+        assertEquals(chunkB.columnCosts.length, chunkB.cursor, "chunk B's own surface pass eventually finishes completely too, never starved forever");
     }
 }

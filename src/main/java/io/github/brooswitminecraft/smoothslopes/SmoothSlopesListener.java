@@ -110,8 +110,17 @@ public final class SmoothSlopesListener {
         // underground pass isn't finished yet returns false and must wait for a genuinely LATER tick
         // to continue (not DEFERRED, which is only for a chunk that unloaded; see
         // drainWithDeferredResume for why it isn't simply re-added to this same active queue).
+        //
+        // MINECRAFT-630 review (comment 58239): this used to gate on serverLevel.hasChunk, which
+        // internally forces/waits on FULL promotion AND treats "loaded but not yet FULL" the same
+        // as "genuinely unloaded" -- a freshly generated chunk whose own Load event fired before
+        // FULL (NeoForge explicitly permits this) could fail that check on its very first attempt
+        // and get stranded in DEFERRED forever, since nothing reloads a chunk that never unloaded.
+        // ChunkSmoothing.mightBeLoaded only asks "is this still a live position at all" -- "not
+        // FULL yet" is left for smooth's own startChunk to retry on a later tick, the same way it
+        // already retries any other not-done-yet chunk, never parked in DEFERRED for that reason.
         drainWithDeferredResume(queue, MAX_CHUNKS_PER_TICK, MAX_CHUNKS_INSPECTED_PER_TICK,
-                pos -> serverLevel.hasChunk(pos.x, pos.z),
+                pos -> ChunkSmoothing.mightBeLoaded(serverLevel, pos.x, pos.z),
                 pos -> ChunkSmoothing.smooth(serverLevel, pos),
                 deferred::add);
     }

@@ -51,16 +51,22 @@ bump: minor
 - Fixed: that same non-waiting lookup could still throw if the chunk's own load future completed
   exceptionally or was cancelled, escaping into an unrelated tick instead of being treated as
   unavailable the same as an incomplete one.
-- Fixed: a chunk's own structure data not being visible yet through the non-waiting lookup was
-  silently treated the same as "this chunk merely has no structures," rather than as a gap that
-  could hide a real structure start -- it is now its own outcome, distinct from both "ready" and
-  "a referenced structure could never be resolved, protect this chunk forever," that retries the
-  whole chunk on a later tick instead.
+- Fixed: a chunk's own structure data (or a referenced structure's) not being visible yet through
+  the non-waiting lookup was silently treated as permanent -- either "this chunk merely has no
+  structures" or "protect this chunk forever" -- rather than as a gap that is exactly as transient
+  as any other not-yet-ready chunk. Both now retry on a later tick instead of being silently
+  skipped or permanently protected.
 - Fixed: the non-waiting lookup itself used to read a ticket-level-driven "is this chunk currently
   being kept loaded" signal, which can reset to not-yet-ready whenever nearby ticket levels
   fluctuate even long after the chunk's real terrain data is finished generating -- in practice
   this meant a retry could wait indefinitely. It now reads the chunk's own generation-completion
   signal instead, which is set once generation reaches the chunk and never reset afterward.
+- Fixed: a freshly generated chunk whose own load notification fires before it is fully promoted
+  (which the game explicitly permits) could fail the queue's own readiness check on its very first
+  attempt and be parked waiting for a reload that would never come for a chunk that simply stays
+  loaded, silently stranding its smoothing forever. That readiness check no longer conflates "not
+  yet fully promoted" with "genuinely unloaded" -- only the latter is parked; the former resumes on
+  a later tick the same way any other not-yet-finished chunk already does.
 - Fixed: the border-column natural-height read (an already-resolved neighbour `ChunkAccess`,
   used for every halo/border sample) and the chunk's own natural-height read disagreed with each
   other on the same column's real topmost solid block by exactly one -- `ChunkAccess.getHeight`

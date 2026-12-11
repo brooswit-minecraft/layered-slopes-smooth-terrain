@@ -4,8 +4,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.CancellationException;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 
 import io.github.brooswitminecraft.layeredslopes.Anchor;
@@ -247,14 +245,10 @@ public final class ChunkSmoothing {
         Map<ChunkPos, ChunkProgress> levelProgress = CHUNK_PROGRESS.computeIfAbsent(level, l -> new ConcurrentHashMap<>());
         ChunkProgress progress = levelProgress.get(pos);
         if (progress == null) {
-            StartOutcome outcome = startChunk(level, pos);
-            if (outcome instanceof StartOutcome.NotReadyYet) {
-                return false; // this chunk's own generation-status future hasn't completed yet: not started, try again later
+            progress = startChunk(level, pos);
+            if (progress == null) {
+                return false; // own chunk not generation-complete yet, or a referenced structure isn't readable yet: not started, retry later
             }
-            if (outcome instanceof StartOutcome.ChunkProtected) {
-                return true; // structures unresolved: the whole chunk was skipped, nothing to resume
-            }
-            progress = ((StartOutcome.Started) outcome).progress();
             levelProgress.put(pos, progress);
         }
         continueChunk(level, pos, progress);
@@ -266,31 +260,22 @@ public final class ChunkSmoothing {
     }
 
     /**
-     * The three ways {@link #startChunk} can end. {@code NotReadyYet} is distinct from {@code
-     * ChunkProtected} on purpose (MINECRAFT-630 review): the chunk's own generation-status future
-     * not having completed YET is an ordinary, common, transient condition that must be retried
-     * shortly, never confused with the genuinely permanent "a referenced structure could never be
-     * resolved, protect this chunk forever" outcome below. (An earlier attempt at this exact
-     * distinction, reading {@code ChunkHolder.getFullChunkFuture()}, never actually converged in
-     * real play -- comment 58233/58235 root-caused why: that future tracks ticket-level-driven
-     * promotion, not generation completion, and {@link #loadedChunkOrNull} now reads the latter
-     * instead.)
-     */
-    private sealed interface StartOutcome {
-        record NotReadyYet() implements StartOutcome {}
-
-        record ChunkProtected() implements StartOutcome {}
-
-        record Started(ChunkProgress progress) implements StartOutcome {}
-    }
-
-    /**
      * First visit only: resolves this chunk's structure bounds and natural heights (both read-only
      * and cheap -- unaffected by the Zippy finding above, which is about block WRITES) and returns a
-     * fresh {@link ChunkProgress} with every cursor at 0, or one of {@link StartOutcome}'s other two
-     * outcomes (see {@link #structureBoundsNear}).
+     * fresh {@link ChunkProgress} with every cursor at 0 -- or {@code null} if this chunk, or a
+     * structure it references, isn't actually readable yet, in which case the caller retries on a
+     * later tick rather than storing any progress (see {@link #structureBoundsNear}).
+     *
+     * <p>MINECRAFT-630 review (comment 58239): an unresolved referenced structure used to be a
+     * distinct, PERMANENT "protect this chunk forever" outcome -- but that unavailability is
+     * exactly as transient as the own-chunk case above (the referenced chunk may simply not have
+     * reached {@code FULL} yet either), and treating it as permanent silently dropped that chunk's
+     * otherwise-eligible smoothing the moment any reference merely hadn't loaded yet. Both cases
+     * now retry identically: the worst case (a reference that truly never resolves) still never
+     * smooths that chunk, same as before, but the common case (a reference that resolves shortly
+     * after) now actually succeeds instead of being silently skipped forever.
      */
-    private static StartOutcome startChunk(ServerLevel level, ChunkPos pos) {
+    private static ChunkProgress startChunk(ServerLevel level, ChunkPos pos) {
         int x0 = pos.getMinBlockX();
         int z0 = pos.getMinBlockZ();
 
@@ -302,15 +287,15 @@ public final class ChunkSmoothing {
         // already-resolved reference too, never straight through the level.
         ChunkAccess ownChunk = loadedChunkOrNull(level, x0 >> 4, z0 >> 4);
         if (ownChunk == null) {
-            return new StartOutcome.NotReadyYet();
+            return null;
         }
 
         // The chunk's own structure starts/references. If a referenced structure's start chunk isn't
-        // loaded, fail closed: skip the whole chunk rather than silently smoothing a column that
-        // structure might actually cover.
+        // readable yet, retry later rather than silently smoothing a column that structure might
+        // actually cover.
         Optional<List<StructureBounds>> structures = structureBoundsNear(level, ownChunk);
         if (structures.isEmpty()) {
-            return new StartOutcome.ChunkProtected();
+            return null;
         }
         List<StructureBounds> structureBounds = structures.get();
 
@@ -357,7 +342,7 @@ public final class ChunkSmoothing {
                         : natural[clampToChunk(dx) + 1][clampToChunk(dz) + 1];
             }
         }
-        return new StartOutcome.Started(new ChunkProgress(natural, structureBounds));
+        return new ChunkProgress(natural, structureBounds);
     }
 
     /**
@@ -587,20 +572,42 @@ public final class ChunkSmoothing {
      * currentlyLoading} override (a chunk still mid-promotion, not actually done). The explicit
      * {@code instanceof LevelChunk} guards against a result at a different, non-{@code LevelChunk}
      * {@link ChunkAccess} subtype in some other status, though {@code FULL} should only ever
-     * produce one.
+     * produce one. {@code getChunkIfPresent} still calls {@code CompletableFuture.getNow}
+     * internally, which rethrows for an exceptional or cancelled completion exactly like {@code
+     * join()} would; {@link NonBlockingRead} (pure Java, no Minecraft types, directly
+     * unit-tested for exactly this) is what guards against that escaping here.
      */
     static ChunkAccess loadedChunkOrNull(ServerLevel level, int chunkX, int chunkZ) {
         ChunkHolder holder = level.getChunkSource().chunkMap.getVisibleChunkIfPresent(ChunkPos.asLong(chunkX, chunkZ));
         if (holder == null) {
             return null;
         }
-        ChunkAccess chunk;
-        try {
-            chunk = holder.getChunkIfPresent(ChunkStatus.FULL);
-        } catch (CancellationException | CompletionException e) {
-            return null;
-        }
+        ChunkAccess chunk = NonBlockingRead.orNullOnExceptionalCompletion(() -> holder.getChunkIfPresent(ChunkStatus.FULL));
         return chunk instanceof LevelChunk ? chunk : null;
+    }
+
+    /**
+     * Whether {@code (chunkX, chunkZ)} has ANY chunk holder right now -- not whether it has
+     * reached {@code FULL} (see {@link #loadedChunkOrNull} for that), just whether it is still a
+     * live position at all. Non-forcing, non-blocking (a plain map lookup, same as {@link
+     * #loadedChunkOrNull}'s own first step).
+     *
+     * <p>MINECRAFT-630 review (comment 58239): {@link SmoothSlopesListener#onLevelTick} used to
+     * gate its active queue on {@code serverLevel.hasChunk(x, z)}, which (per {@code
+     * ChunkSource.hasChunk}'s own bytecode) is {@code getChunk(x, z, ChunkStatus.FULL, false) !=
+     * null} -- the SAME forcing/waiting path {@link #loadedChunkOrNull} exists to avoid, AND it
+     * conflates "genuinely unloaded" with "loaded but not yet FULL." A freshly generated chunk
+     * whose own {@code ChunkEvent.Load} fires before {@code FULL} promotion (NeoForge explicitly
+     * permits this) could fail that gate on its very first queued attempt and get parked in {@code
+     * DEFERRED}, which only reactivates on a LATER {@code ChunkEvent.Load} -- one that never comes
+     * for a chunk that simply stays loaded, stranding its smoothing forever. The listener's active
+     * queue now gates on this method instead: "still a live position, worth attempting" is enough
+     * to let {@link #smooth}'s own {@code startChunk} retry logic handle "not FULL yet" the same
+     * way it already handles any other not-done-yet chunk -- resumed on a later tick via the same
+     * active queue, never parked.
+     */
+    static boolean mightBeLoaded(ServerLevel level, int chunkX, int chunkZ) {
+        return level.getChunkSource().chunkMap.getVisibleChunkIfPresent(ChunkPos.asLong(chunkX, chunkZ)) != null;
     }
 
     /**
@@ -642,8 +649,8 @@ public final class ChunkSmoothing {
      * actually started them when that chunk is loaded. The fail-closed policy for an unresolved
      * reference lives in {@link StructureProtection}, which this only feeds. {@code chunk} itself is
      * always already-resolved: {@link #startChunk} only calls this once {@link #loadedChunkOrNull}
-     * has confirmed it (a not-yet-ready own chunk is a {@code StartOutcome.NotReadyYet}, handled
-     * before this is ever reached -- never conflated with "no structures").
+     * has confirmed it (a not-yet-ready own chunk returns {@code null} before this is ever reached
+     * -- never conflated with "no structures").
      *
      * <p>MINECRAFT-630 review: this used to check {@code hasChunk} and then separately call
      * {@code level.getChunk(x, z)} (the two-arg overload, which -- unlike the four-arg one this

@@ -245,10 +245,14 @@ public final class ChunkSmoothing {
         Map<ChunkPos, ChunkProgress> levelProgress = CHUNK_PROGRESS.computeIfAbsent(level, l -> new ConcurrentHashMap<>());
         ChunkProgress progress = levelProgress.get(pos);
         if (progress == null) {
-            progress = startChunk(level, pos);
-            if (progress == null) {
+            StartOutcome outcome = startChunk(level, pos);
+            if (outcome instanceof StartOutcome.NotReadyYet) {
+                return false; // this chunk's own FULL future hasn't completed yet: not started, try again later
+            }
+            if (outcome instanceof StartOutcome.ChunkProtected) {
                 return true; // structures unresolved: the whole chunk was skipped, nothing to resume
             }
+            progress = ((StartOutcome.Started) outcome).progress();
             levelProgress.put(pos, progress);
         }
         continueChunk(level, pos, progress);
@@ -260,36 +264,61 @@ public final class ChunkSmoothing {
     }
 
     /**
+     * The three ways {@link #startChunk} can end. {@code NotReadyYet} is distinct from {@code
+     * ChunkProtected} on purpose (MINECRAFT-630 review): the chunk's own FULL future not having
+     * completed YET is an ordinary, common, transient condition (this is called right as a chunk
+     * is loading) that must be retried shortly, never confused with the genuinely permanent
+     * "a referenced structure could never be resolved, protect this chunk forever" outcome below.
+     */
+    private sealed interface StartOutcome {
+        record NotReadyYet() implements StartOutcome {}
+
+        record ChunkProtected() implements StartOutcome {}
+
+        record Started(ChunkProgress progress) implements StartOutcome {}
+    }
+
+    /**
      * First visit only: resolves this chunk's structure bounds and natural heights (both read-only
      * and cheap -- unaffected by the Zippy finding above, which is about block WRITES) and returns a
-     * fresh {@link ChunkProgress} with every cursor at 0 -- or {@code null} if a referenced
-     * structure could not be resolved, in which case the whole chunk is skipped exactly as before
-     * (see {@link #structureBoundsNear}).
+     * fresh {@link ChunkProgress} with every cursor at 0, or one of {@link StartOutcome}'s other two
+     * outcomes (see {@link #structureBoundsNear}).
      */
-    private static ChunkProgress startChunk(ServerLevel level, ChunkPos pos) {
+    private static StartOutcome startChunk(ServerLevel level, ChunkPos pos) {
         int x0 = pos.getMinBlockX();
         int z0 = pos.getMinBlockZ();
 
-        // Resolved once per chunk, not per column: the chunk's own structure starts/references, kept to
-        // chunks that are actually loaded (hasChunk) so this never forces a chunk load. If a referenced
-        // structure's start chunk isn't loaded, fail closed: skip the whole chunk rather than silently
-        // smoothing a column that structure might actually cover.
-        Optional<List<StructureBounds>> structures = structureBoundsNear(level, x0 >> 4, z0 >> 4);
+        // MINECRAFT-630 review: resolved ONCE, here, via the same non-forcing/non-waiting lookup as
+        // every neighbour below -- not just "this chunk is obviously loaded, it's the one being
+        // smoothed." ServerChunkCache.hasChunk only checks ticket level, which can be true before
+        // this chunk's own FULL future has actually completed, so the interior reads this chunk
+        // feeds (natural heights, structure starts) must go through this SAME already-resolved
+        // reference too, never straight through the level -- otherwise they would silently re-enter
+        // the exact force/wait-capable path this whole method exists to avoid.
+        ChunkAccess ownChunk = loadedChunkOrNull(level, x0 >> 4, z0 >> 4);
+        if (ownChunk == null) {
+            return new StartOutcome.NotReadyYet();
+        }
+
+        // The chunk's own structure starts/references. If a referenced structure's start chunk isn't
+        // loaded, fail closed: skip the whole chunk rather than silently smoothing a column that
+        // structure might actually cover.
+        Optional<List<StructureBounds>> structures = structureBoundsNear(level, ownChunk);
         if (structures.isEmpty()) {
-            return null;
+            return new StartOutcome.ChunkProtected();
         }
         List<StructureBounds> structureBounds = structures.get();
 
         // Natural surface heights for the chunk plus a one-block border, all read from blocks. (Asking the
         // generator for heights costs milliseconds per column and made chunk generation several times slower.)
-        // The chunk's own 16x16 columns are always loaded (this is that chunk); the border belongs to
-        // neighbouring chunks that may not be. Unlike the worldgen-Feature-time version this replaced
-        // (which only ever ran inside a WorldGenRegion, whose own bounded cache made every neighbour read
-        // safe automatically), this runs against a real ServerLevel, so a border read must never be able
-        // to force that neighbour chunk to load (and, if it does not exist yet, to generate) -- which
-        // would then fire its own ChunkEvent.Load, which queues more smoothing, whose own halo forces its
-        // neighbours, without bound (confirmed live: an unbounded chunk-generation cascade that never
-        // finished a GameTestServer boot).
+        // The chunk's own 16x16 columns read off ownChunk, already confirmed ready above; the border
+        // belongs to neighbouring chunks that may not be. Unlike the worldgen-Feature-time version this
+        // replaced (which only ever ran inside a WorldGenRegion, whose own bounded cache made every
+        // neighbour read safe automatically), this runs against a real ServerLevel, so a border read must
+        // never be able to force that neighbour chunk to load (and, if it does not exist yet, to generate)
+        // -- which would then fire its own ChunkEvent.Load, which queues more smoothing, whose own halo
+        // forces its neighbours, without bound (confirmed live: an unbounded chunk-generation cascade that
+        // never finished a GameTestServer boot).
         //
         // MINECRAFT-630 review: a `hasChunk` check followed by a SEPARATE `level.getBlockState`/
         // `getHeight` call is not enough -- the two are not atomic, and the level's own convenience
@@ -300,13 +329,13 @@ public final class ChunkSmoothing {
         // reference, never back through the level -- an unavailable neighbour instead falls back to
         // the nearest already-known (interior) column's own height, the same "assume flat
         // continuation" no-op this mod's border handling already relies on elsewhere.
+        int minY = level.getMinBuildHeight();
         int[][] natural = new int[HALO_SIZE][HALO_SIZE];
         for (int dx = 0; dx <= 15; dx++) {
             for (int dz = 0; dz <= 15; dz++) {
-                natural[dx + 1][dz + 1] = groundHeight(level, x0 + dx, z0 + dz, false);
+                natural[dx + 1][dz + 1] = groundHeight(ownChunk, minY, x0 + dx, z0 + dz, false);
             }
         }
-        int minY = level.getMinBuildHeight();
         for (int dx = -1; dx <= 16; dx++) {
             for (int dz = -1; dz <= 16; dz++) {
                 if (dx >= 0 && dx <= 15 && dz >= 0 && dz <= 15) {
@@ -320,7 +349,7 @@ public final class ChunkSmoothing {
                         : natural[clampToChunk(dx) + 1][clampToChunk(dz) + 1];
             }
         }
-        return new ChunkProgress(natural, structureBounds);
+        return new StartOutcome.Started(new ChunkProgress(natural, structureBounds));
     }
 
     /**
@@ -526,13 +555,21 @@ public final class ChunkSmoothing {
      * anything to happen in between. Package-private (not {@code private}) specifically so
      * {@link CoinstalledGameTests} can call this exact method directly as a production-path
      * regression -- see its own class doc.
+     *
+     * <p>MINECRAFT-630 review: {@code CompletableFuture.getNow} only substitutes its default for
+     * an INCOMPLETE future -- for one that completed EXCEPTIONALLY (or was cancelled), it rethrows
+     * that exception exactly like {@code join()} would. {@link NonBlockingRead} (pure Java, no
+     * Minecraft types, directly unit-tested for exactly this) is what actually reads the future
+     * here, so an exceptional/cancelled chunk load is treated the same as an unavailable one: this
+     * is a best-effort, non-forcing read, not a place to propagate a worldgen failure up through
+     * an unrelated caller's tick.
      */
     static ChunkAccess loadedChunkOrNull(ServerLevel level, int chunkX, int chunkZ) {
         ChunkHolder holder = level.getChunkSource().chunkMap.getVisibleChunkIfPresent(ChunkPos.asLong(chunkX, chunkZ));
         if (holder == null) {
             return null;
         }
-        ChunkResult<LevelChunk> result = holder.getFullChunkFuture().getNow(ChunkHolder.UNLOADED_LEVEL_CHUNK);
+        ChunkResult<LevelChunk> result = NonBlockingRead.getNowOrDefault(holder.getFullChunkFuture(), ChunkHolder.UNLOADED_LEVEL_CHUNK);
         return result.orElse(null);
     }
 
@@ -573,21 +610,20 @@ public final class ChunkSmoothing {
      * Bounding boxes of every structure touching this chunk: ones that start here (always resolvable,
      * no lookup needed), plus ones that merely reference this chunk, resolved from the chunk that
      * actually started them when that chunk is loaded. The fail-closed policy for an unresolved
-     * reference lives in {@link StructureProtection}, which this only feeds.
+     * reference lives in {@link StructureProtection}, which this only feeds. {@code chunk} itself is
+     * always already-resolved and ready: {@link #startChunk} only calls this once it has confirmed
+     * that via {@link #loadedChunkOrNull} (a not-yet-ready own chunk is a {@code
+     * StartOutcome.NotReadyYet}, handled before this is ever reached -- never conflated with "no
+     * structures" the way it used to be).
      *
      * <p>MINECRAFT-630 review: this used to check {@code hasChunk} and then separately call
      * {@code level.getChunk(x, z)} (the two-arg overload, which -- unlike the four-arg one this
      * class's own {@link #loadedChunkOrNull} uses -- defaults {@code requireChunk} to {@code
      * true}, forcing a load outright if the gap between the two calls ever let the chunk unload).
-     * Both the chunk itself and every referenced chunk now resolve through {@link
-     * #loadedChunkOrNull}'s own non-waiting, non-forcing lookup instead, read directly off that
-     * same reference.
+     * Every REFERENCED chunk resolves through {@link #loadedChunkOrNull}'s own non-waiting,
+     * non-forcing lookup instead, read directly off that same reference.
      */
-    private static Optional<List<StructureBounds>> structureBoundsNear(ServerLevel level, int chunkX, int chunkZ) {
-        ChunkAccess chunk = loadedChunkOrNull(level, chunkX, chunkZ);
-        if (chunk == null) {
-            return Optional.of(List.of());
-        }
+    private static Optional<List<StructureBounds>> structureBoundsNear(ServerLevel level, ChunkAccess chunk) {
         List<StructureBounds> localStarts = new ArrayList<>();
         for (StructureStart start : chunk.getAllStarts().values()) {
             localStarts.addAll(boundsOf(start));

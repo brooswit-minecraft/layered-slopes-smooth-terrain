@@ -48,3 +48,10 @@ bump: minor
   separate `hasChunk`-then-forcing-`getChunk` pair of its own, now resolve through a genuinely
   non-waiting lookup that reads a chunk's own already-completed load future without ever blocking
   on it, and without returning a chunk that is still mid-load.
+- Fixed: that same non-waiting lookup could still throw if the chunk's own load future completed
+  exceptionally or was cancelled, escaping into an unrelated tick instead of being treated as
+  unavailable the same as an incomplete one. Fixed: a chunk's own structure data not being ready
+  yet was previously treated the same as "this chunk merely has no structures," letting
+  smoothing's own natural-height reads fall back to a force/wait-capable path anyway -- it is now
+  its own outcome, distinct from both "ready" and "a referenced structure could never be
+  resolved, protect this chunk forever," that simply retries the whole chunk on a later tick.

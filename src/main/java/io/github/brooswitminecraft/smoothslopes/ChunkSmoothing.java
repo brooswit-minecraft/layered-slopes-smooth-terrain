@@ -357,8 +357,24 @@ public final class ChunkSmoothing {
      * per-chunk cap -- so the combined surface-write cost of every chunk drained in the same tick,
      * not just any one of them alone, stays bounded; see {@link #TICK_SURFACE_WRITE_BUDGET}'s own
      * doc.
+     *
+     * <p>MINECRAFT-630 review (task-review-opus, comment 58244): {@link SmoothSlopesListener}'s
+     * own queue gate ({@link #mightBeLoaded}) only confirms a holder exists, not that this chunk
+     * is still {@code FULL} -- a chunk whose progress already started (so {@link #startChunk}'s
+     * own, stronger check is behind it) could in principle drop back below {@code FULL} again by
+     * the time a LATER tick resumes it. {@link #stepSurfaceColumn}, {@link #stepInteriorColumn}
+     * and {@link #applySurfacePlan}/{@link #smoothTransition} all read and write this chunk's own
+     * blocks straight through {@code level}, which would silently re-enter a force/wait-capable
+     * path in that scenario. So this chunk is re-resolved via the SAME non-forcing {@link
+     * #loadedChunkOrNull} every time this method is entered (once per tick this chunk's work
+     * resumes, not per column -- a chunk cannot unload mid-call, only between ticks); if it is not
+     * currently available, this whole call defers (no steps, no reads, no writes) rather than
+     * falling through to a direct level read of a possibly-not-ready chunk.
      */
     private static void continueChunk(ServerLevel level, ChunkPos pos, ChunkProgress progress) {
+        if (loadedChunkOrNull(level, pos.x, pos.z) == null) {
+            return; // not currently FULL -- defer this chunk's whole resumption to a later tick, untouched
+        }
         TickWriteBudget tickBudget = SURFACE_WRITE_BUDGET_THIS_TICK.computeIfAbsent(level, l -> new TickWriteBudget(TICK_SURFACE_WRITE_BUDGET));
         for (int step = 0; step < CHUNK_STEP_BUDGET && !progress.done(); step++) {
             if (!progress.surfaceDone()) {

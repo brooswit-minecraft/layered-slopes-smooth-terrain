@@ -74,3 +74,8 @@ bump: minor
   again on top of that, landing one block too low (on the dirt a grass block sits on, not the
   grass block itself) every time. This silently misclassified real grassy surfaces as plain ones
   along chunk borders and skipped their layered-grass conversion.
+- Fixed: once a chunk's own smoothing had already started, resuming it on a later tick read and
+  wrote that chunk's own blocks straight through the level without re-confirming it was still
+  ready, the same gap already closed for every neighbour read. The chunk is now re-confirmed ready
+  every time its own resumption continues; if it is not, that tick's resumption is deferred
+  entirely (nothing read, nothing written) rather than risking the same force/wait-capable path.

@@ -158,6 +158,13 @@ class TickSurfaceWriteBudgetTest {
      * for running out of TIME still eventually resumes and completes on a later tick, the same
      * guarantee {@link #everyChunksSurfacePassEventuallyFinishesAcrossEnoughTicksIncludingTwoWriteColumns}
      * already pins down for running out of count.
+     *
+     * <p>MINECRAFT-630 review (task-review-opus, found on 93da708): the ceiling alone could
+     * LIVELOCK a persistently busy tick -- if upstream overhead alone consistently ate the whole
+     * ceiling before this was ever checked, EVERY tick would find time already expired before the
+     * very first column, deferring forever with zero progress. {@link TickWriteBudget#timeRemains}
+     * now exempts the first column of each tick from the ceiling specifically to prevent that; see
+     * {@link #aPersistentlyBusyTickNeverLivelocksAndStillFinishesOneColumnPerTick}.
      */
     private static int advanceChunkWithTimeCeiling(int cursor, int[] columnCosts, TickWriteBudget budget, long nowNanos) {
         while (cursor < columnCosts.length) {
@@ -172,18 +179,20 @@ class TickSurfaceWriteBudgetTest {
     }
 
     @Test
-    void aTimeCeilingDefersFurtherColumnsEvenWithWriteBudgetStillRemaining() {
+    void aTimeCeilingDefersColumnsAfterTheFirstOneEvenWithWriteBudgetStillRemaining() {
         TickWriteBudget budget = new TickWriteBudget(TICK_SURFACE_WRITE_BUDGET);
         long tickStart = 1_000_000_000L;
         budget.reset(TICK_SURFACE_WRITE_BUDGET, tickStart, 2_000_000L); // 2ms ceiling
 
-        // Plenty of write budget left (16), but "now" is already past the 2ms ceiling -- as if a
-        // coinstalled mod's write hook made the FIRST couple of writes alone take this long.
+        // Plenty of write budget left (16), and "now" is already past the 2ms ceiling -- as if a
+        // coinstalled mod's write hook made the FIRST write alone take this long. The very first
+        // column of the tick is still admitted (the livelock-prevention exemption), but every
+        // column after it is genuinely bound by the ceiling.
         long now = tickStart + 3_000_000L;
         int cursor = advanceChunkWithTimeCeiling(0, uniformChunk(256, 1), budget, now);
 
-        assertEquals(0, cursor, "must not process even one column once the time ceiling has elapsed");
-        assertEquals(TICK_SURFACE_WRITE_BUDGET, budget.remaining(), "the unused write budget must not be touched either");
+        assertEquals(1, cursor, "the tick's first column is still admitted despite the elapsed ceiling");
+        assertEquals(TICK_SURFACE_WRITE_BUDGET - 1, budget.remaining(), "only that one column's write was charged");
     }
 
     @Test
@@ -192,15 +201,40 @@ class TickSurfaceWriteBudgetTest {
         int[] columnCosts = uniformChunk(5, 1);
         long tickStart = 1_000_000_000L;
 
-        // This tick's time ceiling elapses immediately -- nothing processed, same as above.
+        // This tick's time ceiling has already elapsed by the time of the check -- only the
+        // livelock-prevention exemption lets the first column through; the rest defer.
         budget.reset(TICK_SURFACE_WRITE_BUDGET, tickStart, 2_000_000L);
         int cursor = advanceChunkWithTimeCeiling(0, columnCosts, budget, tickStart + 3_000_000L);
-        assertEquals(0, cursor, "deferred entirely by the elapsed time ceiling");
+        assertEquals(1, cursor, "only the first column is admitted; the rest defer to the elapsed ceiling");
 
         // A later tick: fresh budget, fresh ceiling, "now" is well within it this time.
         budget.reset(TICK_SURFACE_WRITE_BUDGET, tickStart + 1_000_000_000L, 2_000_000L);
         cursor = advanceChunkWithTimeCeiling(cursor, columnCosts, budget, tickStart + 1_000_000_000L + 100L);
 
         assertEquals(columnCosts.length, cursor, "the whole chunk's surface pass must eventually finish once time allows");
+    }
+
+    @Test
+    void aPersistentlyBusyTickNeverLivelocksAndStillFinishesOneColumnPerTick() {
+        // Worst case: EVERY tick's own upstream overhead alone already exceeds the ceiling by the
+        // time stepSurfaceColumn is first reached -- "now" is always already past the deadline,
+        // every single tick, forever. Without the livelock-prevention exemption this would defer
+        // the same cursor indefinitely with zero progress; with it, exactly one column advances
+        // per tick, so the whole chunk still finishes in a bounded, finite number of ticks.
+        TickWriteBudget budget = new TickWriteBudget(TICK_SURFACE_WRITE_BUDGET);
+        int[] columnCosts = uniformChunk(20, 1);
+        int cursor = 0;
+        int ticks = 0;
+        long tickStart = 1_000_000_000L;
+        while (cursor < columnCosts.length) {
+            budget.reset(TICK_SURFACE_WRITE_BUDGET, tickStart, 2_000_000L);
+            int before = cursor;
+            cursor = advanceChunkWithTimeCeiling(cursor, columnCosts, budget, tickStart + 3_000_000L); // always already "late"
+            assertEquals(before + 1, cursor, "a persistently busy tick must still admit exactly one column, never zero");
+            tickStart += 50_000_000L; // the next ordinary 50ms tick, still arbitrarily "busy"
+            ticks++;
+            assertTrue(ticks <= columnCosts.length, "must finish in at most one tick per column -- never loop forever");
+        }
+        assertEquals(columnCosts.length, ticks, "one column of real progress per tick, no faster and no slower, but never stalled");
     }
 }

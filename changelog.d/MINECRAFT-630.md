@@ -86,3 +86,9 @@ bump: minor
   existing count: once elapsed, further surface writes for that tick stop regardless of how much
   write-count technically remains, and resume on a later tick exactly like running out of count
   already does.
+- Fixed: that new wall-clock ceiling could itself stall all progress indefinitely on a
+  persistently busy tick, if enough other work consistently used up the whole ceiling before this
+  mod's own surface pass ever got a turn -- every tick would then find no time left before writing
+  anything at all, repeating forever. The very first column's worth of work each tick is now
+  always let through regardless of the ceiling, guaranteeing real forward progress every tick
+  while every write after that first one stays bounded exactly as before.

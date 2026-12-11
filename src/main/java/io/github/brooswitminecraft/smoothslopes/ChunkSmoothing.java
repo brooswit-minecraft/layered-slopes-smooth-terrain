@@ -943,6 +943,14 @@ public final class ChunkSmoothing {
      * exactly where {@code grabChunkFast} is actually invoked from, so whether this alone resolves
      * the measured stall needs a matching Zippy rerun to confirm, same as every other fix in this
      * review chain.
+     *
+     * <p>MINECRAFT-630 review (task-review-opus, found on 1b0a098): {@code Level.setBlock}'s own
+     * notify-or-not decision is guarded by the post-write state it reads back still matching the
+     * state that was actually requested -- a write that got cancelled or silently replaced (by
+     * some block-specific logic, or by a mod reacting to the write) must NOT be reported to
+     * clients/lighting/neighbours as if the requested state had taken effect. This now checks that
+     * explicitly before notifying, rather than unconditionally notifying with whatever the chunk
+     * now reports.
      */
     private static void setViaChunk(ServerLevel level, LevelChunk chunk, BlockPos pos, BlockState newState) {
         BlockState oldState = chunk.setBlockState(pos, newState, false);
@@ -950,6 +958,9 @@ public final class ChunkSmoothing {
             return; // same early-exit Level.setBlock itself has, e.g. a position outside this chunk's loaded section range
         }
         BlockState confirmedNewState = chunk.getBlockState(pos);
+        if (!confirmedNewState.equals(newState)) {
+            return; // the write was cancelled or replaced -- never notify for a state that was not actually applied as requested
+        }
         level.markAndNotifyBlock(pos, chunk, oldState, confirmedNewState, Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE, 512);
     }
 }

@@ -4,6 +4,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 
 import io.github.brooswitminecraft.layeredslopes.Anchor;
@@ -16,7 +18,6 @@ import it.unimi.dsi.fastutil.longs.LongSet;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ChunkHolder;
-import net.minecraft.server.level.ChunkResult;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.world.level.BlockGetter;
@@ -27,6 +28,7 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraft.world.level.levelgen.structure.Structure;
@@ -245,10 +247,14 @@ public final class ChunkSmoothing {
         Map<ChunkPos, ChunkProgress> levelProgress = CHUNK_PROGRESS.computeIfAbsent(level, l -> new ConcurrentHashMap<>());
         ChunkProgress progress = levelProgress.get(pos);
         if (progress == null) {
-            progress = startChunk(level, pos);
-            if (progress == null) {
+            StartOutcome outcome = startChunk(level, pos);
+            if (outcome instanceof StartOutcome.NotReadyYet) {
+                return false; // this chunk's own generation-status future hasn't completed yet: not started, try again later
+            }
+            if (outcome instanceof StartOutcome.ChunkProtected) {
                 return true; // structures unresolved: the whole chunk was skipped, nothing to resume
             }
+            progress = ((StartOutcome.Started) outcome).progress();
             levelProgress.put(pos, progress);
         }
         continueChunk(level, pos, progress);
@@ -260,41 +266,51 @@ public final class ChunkSmoothing {
     }
 
     /**
+     * The three ways {@link #startChunk} can end. {@code NotReadyYet} is distinct from {@code
+     * ChunkProtected} on purpose (MINECRAFT-630 review): the chunk's own generation-status future
+     * not having completed YET is an ordinary, common, transient condition that must be retried
+     * shortly, never confused with the genuinely permanent "a referenced structure could never be
+     * resolved, protect this chunk forever" outcome below. (An earlier attempt at this exact
+     * distinction, reading {@code ChunkHolder.getFullChunkFuture()}, never actually converged in
+     * real play -- comment 58233/58235 root-caused why: that future tracks ticket-level-driven
+     * promotion, not generation completion, and {@link #loadedChunkOrNull} now reads the latter
+     * instead.)
+     */
+    private sealed interface StartOutcome {
+        record NotReadyYet() implements StartOutcome {}
+
+        record ChunkProtected() implements StartOutcome {}
+
+        record Started(ChunkProgress progress) implements StartOutcome {}
+    }
+
+    /**
      * First visit only: resolves this chunk's structure bounds and natural heights (both read-only
      * and cheap -- unaffected by the Zippy finding above, which is about block WRITES) and returns a
-     * fresh {@link ChunkProgress} with every cursor at 0 -- or {@code null} if a referenced
-     * structure could not be resolved, in which case the whole chunk is skipped exactly as before
-     * (see {@link #structureBoundsNear}).
+     * fresh {@link ChunkProgress} with every cursor at 0, or one of {@link StartOutcome}'s other two
+     * outcomes (see {@link #structureBoundsNear}).
      */
-    private static ChunkProgress startChunk(ServerLevel level, ChunkPos pos) {
+    private static StartOutcome startChunk(ServerLevel level, ChunkPos pos) {
         int x0 = pos.getMinBlockX();
         int z0 = pos.getMinBlockZ();
 
-        // MINECRAFT-630 review (58228, finding 2) considered resolving this chunk the SAME
-        // non-forcing way as every neighbour below. Reverted (acceptance evidence, not just
-        // source review): the chunk reference loadedChunkOrNull hands back here -- via
-        // ChunkHolder.getFullChunkFuture().getNow() -- carries a STALE heightmap relative to the
-        // SAME chunk resolved through level.getChunk(x, z) at the exact same instant; confirmed
-        // live by comparing the two side by side (not assumed): e.g. ownChunk's own
-        // Heightmap.Types.OCEAN_FLOOR read back exactly one Y below level's, systematically,
-        // for every tested column. Reading natural heights off that stale reference silently
-        // misclassified real GRASS_BLOCK surfaces as PLAIN (one row low, landing on the DIRT
-        // beneath it instead), which is exactly what made FreeTerraForged- and paired-acceptance
-        // CI runs produce ZERO layered blocks despite smoothing otherwise running normally.
-        // Forcing a read of THIS chunk specifically carries none of the actual MINECRAFT-630 risk
-        // (forcing a NEIGHBOUR's load/generation, unbounded): this chunk's own already-completed
-        // load is LITERALLY why this method is running right now (one tick after its own
-        // ChunkEvent.Load), so forcing it can never cascade into generating some OTHER chunk, and
-        // -- per this same evidence -- is also the only one of the two that reads this chunk's
-        // own current, correct state.
-        ChunkAccess ownChunk = level.getChunk(x0 >> 4, z0 >> 4);
+        // MINECRAFT-630 review: resolved ONCE, here, via the same non-forcing, non-waiting lookup
+        // as every neighbour below -- not just "this chunk is obviously loaded, it's the one being
+        // smoothed." ServerChunkCache.hasChunk only checks ticket level, which can be true before
+        // this chunk's own generation-status future has actually completed, so the interior reads
+        // this chunk feeds (natural heights, structure starts) go through this SAME
+        // already-resolved reference too, never straight through the level.
+        ChunkAccess ownChunk = loadedChunkOrNull(level, x0 >> 4, z0 >> 4);
+        if (ownChunk == null) {
+            return new StartOutcome.NotReadyYet();
+        }
 
         // The chunk's own structure starts/references. If a referenced structure's start chunk isn't
         // loaded, fail closed: skip the whole chunk rather than silently smoothing a column that
         // structure might actually cover.
         Optional<List<StructureBounds>> structures = structureBoundsNear(level, ownChunk);
         if (structures.isEmpty()) {
-            return null;
+            return new StartOutcome.ChunkProtected();
         }
         List<StructureBounds> structureBounds = structures.get();
 
@@ -317,21 +333,15 @@ public final class ChunkSmoothing {
         // non-forcing overload, and every read below goes straight to that same already-resolved
         // reference, never back through the level -- an unavailable neighbour instead falls back to
         // the nearest already-known (interior) column's own height, the same "assume flat
-        // continuation" no-op this mod's border handling already relies on elsewhere.
-        // MINECRAFT-630 review: deliberately groundHeight(level, ...) here, NOT the ChunkAccess
-        // overload against ownChunk -- confirmed live that the two disagree for this exact chunk
-        // (by exactly one Y, systematically) even when ownChunk itself comes from the forcing
-        // level.getChunk(x, z) above. Whatever the precise cause (FreeTerraForged's own surface
-        // handling is the prime suspect, not yet root-caused further), level.getHeight is the one
-        // that actually matches this chunk's real, final block data -- going through ownChunk
-        // here reintroduced the same zero-layered-blocks acceptance failure this whole revert is
-        // for. ownChunk is still used for structureBoundsNear and the border neighbours below,
-        // where no such discrepancy was observed.
+        // continuation" no-op this mod's border handling already relies on elsewhere. The earlier
+        // disagreement between this overload and the level-based one (comment 58233) was its own
+        // bug in groundHeight's ChunkAccess overload, now fixed (see HeightmapConvention) -- not a
+        // reason to avoid reading off ownChunk here.
         int minY = level.getMinBuildHeight();
         int[][] natural = new int[HALO_SIZE][HALO_SIZE];
         for (int dx = 0; dx <= 15; dx++) {
             for (int dz = 0; dz <= 15; dz++) {
-                natural[dx + 1][dz + 1] = groundHeight(level, x0 + dx, z0 + dz, false);
+                natural[dx + 1][dz + 1] = groundHeight(ownChunk, minY, x0 + dx, z0 + dz, false);
             }
         }
         for (int dx = -1; dx <= 16; dx++) {
@@ -347,7 +357,7 @@ public final class ChunkSmoothing {
                         : natural[clampToChunk(dx) + 1][clampToChunk(dz) + 1];
             }
         }
-        return new ChunkProgress(natural, structureBounds);
+        return new StartOutcome.Started(new ChunkProgress(natural, structureBounds));
     }
 
     /**
@@ -556,19 +566,41 @@ public final class ChunkSmoothing {
      *
      * <p>MINECRAFT-630 review: {@code CompletableFuture.getNow} only substitutes its default for
      * an INCOMPLETE future -- for one that completed EXCEPTIONALLY (or was cancelled), it rethrows
-     * that exception exactly like {@code join()} would. {@link NonBlockingRead} (pure Java, no
-     * Minecraft types, directly unit-tested for exactly this) is what actually reads the future
-     * here, so an exceptional/cancelled chunk load is treated the same as an unavailable one: this
-     * is a best-effort, non-forcing read, not a place to propagate a worldgen failure up through
-     * an unrelated caller's tick.
+     * that exception exactly like {@code join()} would, so an exceptional/cancelled chunk load is
+     * explicitly caught and treated the same as an unavailable one below: this is a best-effort,
+     * non-forcing read, not a place to propagate a worldgen failure up through an unrelated
+     * caller's tick.
+     *
+     * <p>MINECRAFT-630 review (comment 58235, verified against the exact installed NeoForge
+     * bytecode): this used to read {@link ChunkHolder#getFullChunkFuture()}, which tracks
+     * TICKET-LEVEL-driven "full chunk" promotion/demotion (it can be reset to a fresh incomplete
+     * future whenever ticket level drops below the FULL threshold and rises again), not whether
+     * this chunk has actually finished GENERATING -- in a real, actively-ticketed server this
+     * future essentially never stayed completed long enough for a one-tick-later read to catch it,
+     * which is what made an earlier retry-based attempt at this never converge. {@code
+     * ChunkHolder.getChunkIfPresent(ChunkStatus.FULL)} (inherited from {@code
+     * GenerationChunkHolder}) reads the GENERATION-status future instead -- set once when
+     * generation reaches {@code FULL} and never reset afterward regardless of later ticket
+     * churn -- which is the actually stable signal for "is this chunk's real terrain data ready to
+     * read." This is also exactly what {@code ServerChunkCache.getChunkNow}'s own ordinary
+     * cache-miss branch calls on the same holder, just without its earlier {@code
+     * currentlyLoading} override (a chunk still mid-promotion, not actually done). The explicit
+     * {@code instanceof LevelChunk} guards against a result at a different, non-{@code LevelChunk}
+     * {@link ChunkAccess} subtype in some other status, though {@code FULL} should only ever
+     * produce one.
      */
     static ChunkAccess loadedChunkOrNull(ServerLevel level, int chunkX, int chunkZ) {
         ChunkHolder holder = level.getChunkSource().chunkMap.getVisibleChunkIfPresent(ChunkPos.asLong(chunkX, chunkZ));
         if (holder == null) {
             return null;
         }
-        ChunkResult<LevelChunk> result = NonBlockingRead.getNowOrDefault(holder.getFullChunkFuture(), ChunkHolder.UNLOADED_LEVEL_CHUNK);
-        return result.orElse(null);
+        ChunkAccess chunk;
+        try {
+            chunk = holder.getChunkIfPresent(ChunkStatus.FULL);
+        } catch (CancellationException | CompletionException e) {
+            return null;
+        }
+        return chunk instanceof LevelChunk ? chunk : null;
     }
 
     /**
@@ -609,9 +641,9 @@ public final class ChunkSmoothing {
      * no lookup needed), plus ones that merely reference this chunk, resolved from the chunk that
      * actually started them when that chunk is loaded. The fail-closed policy for an unresolved
      * reference lives in {@link StructureProtection}, which this only feeds. {@code chunk} itself is
-     * always already-resolved: {@link #startChunk} passes in its own forced {@code level.getChunk}
-     * result, so this never needs its own fallback and never silently treats an own-chunk read gap
-     * as "no structures."
+     * always already-resolved: {@link #startChunk} only calls this once {@link #loadedChunkOrNull}
+     * has confirmed it (a not-yet-ready own chunk is a {@code StartOutcome.NotReadyYet}, handled
+     * before this is ever reached -- never conflated with "no structures").
      *
      * <p>MINECRAFT-630 review: this used to check {@code hasChunk} and then separately call
      * {@code level.getChunk(x, z)} (the two-arg overload, which -- unlike the four-arg one this

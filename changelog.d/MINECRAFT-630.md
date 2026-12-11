@@ -53,11 +53,14 @@ bump: minor
   unavailable the same as an incomplete one.
 - Fixed: a chunk's own structure data not being visible yet through the non-waiting lookup was
   silently treated the same as "this chunk merely has no structures," rather than as a gap that
-  could hide a real structure start. The chunk currently being smoothed is always resolved
-  directly instead now (never through the non-waiting lookup) for both its structure data and its
-  own natural heights: forcing a read of a chunk whose own load this very step was already
-  triggered by can never cascade into loading or generating anything else, unlike forcing a
-  neighbour -- the actual risk the non-waiting lookup exists for.
+  could hide a real structure start -- it is now its own outcome, distinct from both "ready" and
+  "a referenced structure could never be resolved, protect this chunk forever," that retries the
+  whole chunk on a later tick instead.
+- Fixed: the non-waiting lookup itself used to read a ticket-level-driven "is this chunk currently
+  being kept loaded" signal, which can reset to not-yet-ready whenever nearby ticket levels
+  fluctuate even long after the chunk's real terrain data is finished generating -- in practice
+  this meant a retry could wait indefinitely. It now reads the chunk's own generation-completion
+  signal instead, which is set once generation reaches the chunk and never reset afterward.
 - Fixed: the border-column natural-height read (an already-resolved neighbour `ChunkAccess`,
   used for every halo/border sample) and the chunk's own natural-height read disagreed with each
   other on the same column's real topmost solid block by exactly one -- `ChunkAccess.getHeight`

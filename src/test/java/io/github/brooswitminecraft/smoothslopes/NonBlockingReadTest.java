@@ -1,7 +1,9 @@
 package io.github.brooswitminecraft.smoothslopes;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
@@ -58,5 +60,56 @@ class NonBlockingReadTest {
         } catch (CancellationException expected) {
             // exactly what orNullOnExceptionalCompletion must itself catch
         }
+    }
+
+    /**
+     * MINECRAFT-630 review (comment 58419): {@link NonBlockingRead#isReadyNonBlocking} is the
+     * exact production seam {@code ChunkSmoothing.sableNeighbourReady} calls to decide whether
+     * Sable's own ticket-level future ({@code ChunkHolder.getFullChunkFuture()}) has reached a
+     * genuine SUCCESS, not merely {@code isDone()} -- which is also true for a normally-completed
+     * failure value, an exceptional completion, or a cancellation. These drive it with a real
+     * {@code CompletableFuture<String>} and plain string sentinels, distinguishing all three
+     * "not ready" cases from the one "ready" case, and confirm the pending case eventually
+     * resumes once the future genuinely completes with success.
+     */
+    @Test
+    void aPendingFutureIsNotReady() {
+        CompletableFuture<String> future = new CompletableFuture<>();
+        assertFalse(NonBlockingRead.isReadyNonBlocking(future, "pending", "success"::equals));
+    }
+
+    @Test
+    void aFutureCompletedWithANonSuccessValueIsNotReady() {
+        // The "isDone() but not successful" case isDone() alone would wrongly call ready.
+        CompletableFuture<String> future = CompletableFuture.completedFuture("error");
+        assertFalse(NonBlockingRead.isReadyNonBlocking(future, "pending", "success"::equals));
+    }
+
+    @Test
+    void aFutureCompletedWithTheSuccessValueIsReady() {
+        CompletableFuture<String> future = CompletableFuture.completedFuture("success");
+        assertTrue(NonBlockingRead.isReadyNonBlocking(future, "pending", "success"::equals));
+    }
+
+    @Test
+    void anExceptionallyCompletedFutureIsNotReady() {
+        CompletableFuture<String> future = new CompletableFuture<>();
+        future.completeExceptionally(new RuntimeException("load failed"));
+        assertFalse(NonBlockingRead.isReadyNonBlocking(future, "pending", s -> true));
+    }
+
+    @Test
+    void aCancelledFutureIsNotReady() {
+        CompletableFuture<String> future = new CompletableFuture<>();
+        future.cancel(false);
+        assertFalse(NonBlockingRead.isReadyNonBlocking(future, "pending", s -> true));
+    }
+
+    @Test
+    void aPendingFutureThatLaterCompletesWithSuccessEventuallyBecomesReady() {
+        CompletableFuture<String> future = new CompletableFuture<>();
+        assertFalse(NonBlockingRead.isReadyNonBlocking(future, "pending", "success"::equals), "pending: not ready yet");
+        future.complete("success");
+        assertTrue(NonBlockingRead.isReadyNonBlocking(future, "pending", "success"::equals), "ready: the future has since completed with success");
     }
 }

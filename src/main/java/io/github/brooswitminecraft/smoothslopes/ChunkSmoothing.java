@@ -16,6 +16,7 @@ import it.unimi.dsi.fastutil.longs.LongSet;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ChunkHolder;
+import net.minecraft.server.level.ChunkResult;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.world.level.BlockGetter;
@@ -562,19 +563,24 @@ public final class ChunkSmoothing {
      * while that ticket-level future is still incomplete (ticket churn), in which case Sable's own
      * fast path still misses and falls back to its forcing load regardless of what THIS mod found.
      * So "ready" here means BOTH signals, delegated to the pure, fast-testable {@link
-     * SableReadiness#ready}. {@code CompletableFuture.isDone()} never blocks and never rethrows for
-     * an exceptional/cancelled completion (unlike {@code getNow}/{@code join}), so no {@link
-     * NonBlockingRead} guard is needed for that one peek. Package-private (not {@code private})
-     * specifically so {@link CoinstalledGameTests} can call this exact method directly as a
-     * production-path regression, same as {@link #loadedChunkOrNull}.
+     * SableReadiness#ready}.
+     *
+     * <p>MINECRAFT-630 review (comment 58419): {@code CompletableFuture.isDone()} alone is true
+     * for a genuine success, a normally-completed-but-unsuccessful {@code ChunkResult.error(...)}
+     * value, AND an exceptional/cancelled completion -- only the first actually means Sable's own
+     * fast path would hit. {@link NonBlockingRead#isReadyNonBlocking} (pure, fast-tested against a
+     * real {@code CompletableFuture}) is the one call that distinguishes all three correctly;
+     * {@code ChunkResult::isSuccess} is the exact same success check {@code ChunkResult.orElse}
+     * (what Sable's own {@code grabChunkFast} calls) is built on.
      */
-    static boolean sableNeighbourReady(ServerLevel level, int chunkX, int chunkZ) {
+    private static boolean sableNeighbourReady(ServerLevel level, int chunkX, int chunkZ) {
         ChunkHolder holder = level.getChunkSource().chunkMap.getVisibleChunkIfPresent(ChunkPos.asLong(chunkX, chunkZ));
         if (holder == null) {
             return false;
         }
         boolean generationFull = NonBlockingRead.orNullOnExceptionalCompletion(() -> holder.getChunkIfPresent(ChunkStatus.FULL)) instanceof LevelChunk;
-        boolean ticketFullComplete = holder.getFullChunkFuture().isDone();
+        boolean ticketFullComplete = NonBlockingRead.isReadyNonBlocking(
+                holder.getFullChunkFuture(), ChunkResult.error("pending"), ChunkResult::isSuccess);
         return SableReadiness.ready(generationFull, ticketFullComplete);
     }
 

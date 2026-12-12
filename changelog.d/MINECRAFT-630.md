@@ -114,6 +114,10 @@ bump: minor
   actually hit -- the two can disagree under ticket churn, in which case Sable's own fast path still
   misses and forces its own load regardless of what this mod found. Readiness now requires both
   signals together before treating a border write as safe.
+- Fixed: that same ticket-level readiness check used a raw "is this future done yet" signal, which
+  is also true for a normally-completed but UNSUCCESSFUL result and for an exceptionally completed
+  or cancelled one -- only a genuine success actually means Sable's own fast path would hit. It now
+  distinguishes a real success from all three other cases before treating a neighbour as ready.
 - Fixed: the underground/overhang pass's own border writes had no readiness check at all, entering
   the identical Sable hook the surface pass's check already guarded against -- now gated the same
   way, deferring that one transition (unwritten, un-advanced) rather than writing straight through.

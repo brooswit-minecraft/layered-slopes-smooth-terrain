@@ -98,3 +98,14 @@ bump: minor
   against, not proven to eliminate) how many times that resolution happens per write is aimed
   specifically at a measured stall where a coinstalled mod's own hook on that resolution made each
   real write far more expensive than throttling how many begin per tick alone could address.
+- Fixed: a persisting tick-time stall with that coinstalled mod (Sable), even after the chunk-reuse
+  change above, was traced to Sable's own per-block-change hook (`LevelChunkMixin`, wrapping
+  `LevelChunkSection.setBlockState` directly -- unavoidable for any write regardless of call path)
+  and its own 6-face-adjacent neighbour check (`VoxelNeighborhoodState`): for a column at a chunk
+  edge, that check's cross-chunk neighbour lookup (`LevelAccelerator.grabChunkFast`) first tries
+  Sable's own ticket-level-driven fast path and, on a miss, falls back to a forcing/blocking chunk
+  load of its own. A border surface column's write could trigger exactly that fallback whenever the
+  specific adjacent chunk(s) Sable would need weren't loaded yet. Border columns now check, via this
+  mod's own reliable non-forcing lookup, that every adjacent chunk their own write could cause Sable
+  to look at is already loaded; if not, that column's write defers to a later tick, the same as any
+  other not-yet-ready dependency, instead of writing and letting Sable force the load.

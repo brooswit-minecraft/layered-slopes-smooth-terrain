@@ -432,6 +432,26 @@ public final class ChunkSmoothing {
      * eliminate, the measured stall -- Sable's own source is not available to confirm exactly
      * where its hook runs; a matching Zippy rerun is the only way to confirm whether this is
      * sufficient on its own.
+     *
+     * <p>MINECRAFT-630 review (comment 58406, root-caused against Sable 2.0.5's own published
+     * source): the stall persisted at the exact head that reduced redundant chunk resolution,
+     * because Sable's {@code LevelChunkMixin} wraps {@code LevelChunkSection.setBlockState}
+     * ITSELF (inside {@code LevelChunk.setBlockState}) -- unavoidable for any real write,
+     * regardless of call path -- and dispatches to {@code handleBlockChange ->
+     * VoxelNeighborhoodState.getState}, which inspects the 6 face-adjacent neighbours of the
+     * changed block. For a column at this chunk's own edge ({@code dx}/{@code dz} 0 or 15), one
+     * of those neighbours crosses into an ADJACENT chunk, resolved through Sable's OWN {@code
+     * LevelAccelerator.grabChunkFast} -- which tries a non-forcing lookup via {@code
+     * ChunkHolder.getFullChunkFuture()} (the same ticket-level-driven, unreliable signal this mod
+     * already moved away from in comment 58235) and, when THAT misses, falls back to a FORCING
+     * {@code level.getChunk(x, z)}. We cannot change Sable's own code, but we can avoid ever
+     * triggering that forcing fallback: {@link #borderNeighboursReady} confirms, via THIS mod's
+     * own reliable {@link #loadedChunkOrNull}, that every neighbour chunk a border column's write
+     * would hand to Sable is already loaded, deferring (never skipping) the column otherwise --
+     * the same "defer, retry later, never force" discipline already applied to every one of this
+     * mod's own neighbour reads, now extended to a neighbour SABLE itself would need. Only checked
+     * when a real write (cost {@code > 0}) would actually happen, since {@code handleBlockChange}
+     * only fires when the chunk's own write genuinely changes something.
      */
     private static boolean stepSurfaceColumn(ServerLevel level, LevelChunk chunk, ChunkPos pos, ChunkProgress progress, TickWriteBudget tickBudget) {
         int dx = progress.surfaceColumn / 16;
@@ -470,9 +490,36 @@ public final class ChunkSmoothing {
         if (!tickBudget.canAfford(cost) || !tickBudget.timeRemains(System.nanoTime())) {
             return false; // this column's WHOLE operation (including a two-write rise+conversion) must wait, never half-applied
         }
+        if (cost > 0 && !borderNeighboursReady(level, pos, dx, dz)) {
+            return false; // a real write here would trigger Sable's own forcing fallback for an unready cross-chunk neighbour -- defer, don't force it ourselves
+        }
         applySurfacePlan(level, chunk, top, layered, plan);
         tickBudget.consume(cost);
         progress.surfaceColumn++;
+        return true;
+    }
+
+    /**
+     * @return whether every ADJACENT chunk Sable's own {@code VoxelNeighborhoodState.getState}
+     *         would need to resolve for a real write at this chunk's own column {@code (dx, dz)}
+     *         is already loaded (see {@link #stepSurfaceColumn}'s own note) -- always {@code true}
+     *         for a non-border column, since none of its 6 face-adjacent neighbours leave this
+     *         chunk. Never forces anything itself: {@link #loadedChunkOrNull} is the same
+     *         non-waiting lookup every other neighbour read in this file already uses.
+     */
+    private static boolean borderNeighboursReady(ServerLevel level, ChunkPos pos, int dx, int dz) {
+        if (dx == 0 && loadedChunkOrNull(level, pos.x - 1, pos.z) == null) {
+            return false;
+        }
+        if (dx == 15 && loadedChunkOrNull(level, pos.x + 1, pos.z) == null) {
+            return false;
+        }
+        if (dz == 0 && loadedChunkOrNull(level, pos.x, pos.z - 1) == null) {
+            return false;
+        }
+        if (dz == 15 && loadedChunkOrNull(level, pos.x, pos.z + 1) == null) {
+            return false;
+        }
         return true;
     }
 

@@ -213,12 +213,12 @@ public final class ChunkSmoothing {
         @SuppressWarnings("unchecked")
         final List<Transition>[][] halo = new List[HALO_SIZE][HALO_SIZE];
 
-        // Surface cursor (phase 0): a round-robin sweep over all CHUNK_COLUMNS columns (see
-        // RoundRobinWork), not a linear 0..255 walk -- a column whose own write would risk
-        // Sable's forcing fallback (see borderNeighboursReady) is left PENDING and the sweep
-        // moves on to a different column instead, so one blocked border column never stalls
-        // every other column behind it (MINECRAFT-630 review, comment 58414/58415).
-        final RoundRobinWork surfaceWork = new RoundRobinWork(CHUNK_COLUMNS);
+        // Surface cursor (phase 0): a round-robin sweep over all CHUNK_COLUMNS columns, ONE step
+        // each (see ColumnSweep) -- not a linear 0..255 walk. A column whose own write would risk
+        // Sable's forcing fallback (see borderNeighboursReady) defers (ColumnSweep.StepOutcome.DEFER)
+        // and the sweep moves on to a different column instead, so one blocked border column never
+        // stalls every other column behind it (MINECRAFT-630 review, comment 58414/58415).
+        final ColumnSweep surfaceWork = new ColumnSweep(CHUNK_COLUMNS, col -> 1);
 
         // Halo-scan cursor (phase A): haloColumn in [0, HALO_COLUMNS]; haloColumn == HALO_COLUMNS means phase A is done.
         // haloScan is null exactly when haloColumn's own scan has not started yet. Every column's
@@ -229,16 +229,20 @@ public final class ChunkSmoothing {
         HaloColumnScan.State haloScan;
 
         // Interior-smoothing cursor (phase B, only advances once phase A is fully done): same
-        // round-robin/skip discipline as surfaceWork, now ALSO guarded against Sable's forcing
-        // fallback at a border column's own real write (see smoothTransition). Each column keeps
-        // ITS OWN next-transition index -- not one shared scalar -- since columns are no longer
-        // necessarily finished in index order.
-        final RoundRobinWork interiorWork = new RoundRobinWork(CHUNK_COLUMNS);
-        final int[] interiorTransitionIndex = new int[CHUNK_COLUMNS];
+        // ColumnSweep discipline as surfaceWork, now ALSO guarded against Sable's forcing
+        // fallback at a border column's own real write (see smoothTransition) -- but with a
+        // PER-COLUMN step count (its own cached transition list's size, read lazily since halo
+        // isn't fully populated until phase A finishes), since a column's own transitions must
+        // still complete in order, one write-decision at a time.
+        final ColumnSweep interiorWork = new ColumnSweep(CHUNK_COLUMNS, this::haloTransitionCount);
 
         ChunkProgress(int[][] natural, List<StructureBounds> structures) {
             this.natural = natural;
             this.structures = structures;
+        }
+
+        private int haloTransitionCount(int col) {
+            return halo[col / 16 + 1][col % 16 + 1].size();
         }
 
         boolean surfaceDone() {
@@ -466,26 +470,28 @@ public final class ChunkSmoothing {
      * <p>MINECRAFT-630 review (comment 58414/58415): a linear 0..255 cursor meant a single
      * border-blocked column stalled EVERY later column behind it for the whole call, even columns
      * that have no border dependency at all and could have written immediately. {@code
-     * progress.surfaceWork} ({@link RoundRobinWork}) instead sweeps past a border-blocked column
-     * (leaving it pending, never marking it done) and tries a DIFFERENT pending column within the
-     * same call -- so safe, non-border progress continues while one specific edge is unavailable,
-     * and the blocked column is simply found again on a later sweep, same "defer, never skip"
-     * discipline as every other not-yet-ready dependency in this file. Only a genuinely exhausted
-     * tick-wide write budget (shared across every chunk, not this column alone) still stops the
-     * whole call outright -- trying a different column wouldn't help there, since the budget that
-     * blocked this one blocks every other cost-{@code >0} column too.
+     * progress.surfaceWork} ({@link ColumnSweep}) instead sweeps past a border-blocked column
+     * ({@code StepOutcome.DEFER}, leaving it pending) and tries a DIFFERENT pending column within
+     * the same call -- so safe, non-border progress continues while one specific edge is
+     * unavailable, and the blocked column is simply found again on a later sweep, same "defer,
+     * never skip" discipline as every other not-yet-ready dependency in this file. Only a
+     * genuinely exhausted tick-wide write budget ({@code StepOutcome.ABORT}, shared across every
+     * chunk, not this column alone) still stops the whole call outright -- trying a different
+     * column wouldn't help there, since the budget that blocked this one blocks every other
+     * cost-{@code >0} column too.
+     *
+     * <p>MINECRAFT-630 review (comment 58425/58426): this orchestration -- and the identical one
+     * in {@link #stepInteriorColumn} -- is {@link ColumnSweep#tryStep}, the exact production seam
+     * {@link ColumnSweepTest} fast-tests directly.
      */
     private static boolean stepSurfaceColumn(ServerLevel level, LevelChunk chunk, ChunkPos pos, ChunkProgress progress, TickWriteBudget tickBudget) {
-        int attempts = progress.surfaceWork.remainingCount();
-        for (int attempt = 0; attempt < attempts; attempt++) {
-            int col = progress.surfaceWork.next();
+        return progress.surfaceWork.tryStep((col, stepIndex) -> {
             int dx = col / 16;
             int dz = col % 16;
             int x = pos.getMinBlockX() + dx;
             int z = pos.getMinBlockZ() + dz;
             if (StructureBounds.containsAny(progress.structures, x, z)) {
-                progress.surfaceWork.markDone(col); // inside a structure's footprint: no writes possible, free to advance regardless of budget
-                return true;
+                return ColumnSweep.StepOutcome.ADVANCE; // inside a structure's footprint: no writes possible, free to advance regardless of budget
             }
             int[][] around = new int[3][3];
             for (int a = 0; a < 3; a++) {
@@ -513,17 +519,15 @@ public final class ChunkSmoothing {
 
             int cost = surfaceWriteCost(plan.outcome());
             if (!tickBudget.canAfford(cost) || !tickBudget.timeRemains(System.nanoTime())) {
-                return false; // this column's WHOLE operation (including a two-write rise+conversion) must wait, never half-applied -- and so must every other cost->0 column this tick
+                return ColumnSweep.StepOutcome.ABORT; // this column's WHOLE operation (including a two-write rise+conversion) must wait, never half-applied -- and so must every other cost->0 column this tick
             }
             if (cost > 0 && !borderNeighboursReady(level, pos, dx, dz)) {
-                continue; // THIS column's own write would trigger Sable's own forcing fallback -- leave it pending, try a different column instead
+                return ColumnSweep.StepOutcome.DEFER; // THIS column's own write would trigger Sable's own forcing fallback -- leave it pending, try a different column instead
             }
             applySurfacePlan(level, chunk, top, layered, plan);
             tickBudget.consume(cost);
-            progress.surfaceWork.markDone(col);
-            return true;
-        }
-        return false; // every remaining column is currently border-blocked: no progress possible this call, resume later
+            return ColumnSweep.StepOutcome.ADVANCE;
+        });
     }
 
     /**
@@ -786,25 +790,27 @@ public final class ChunkSmoothing {
      * writes used to go straight through {@link #smoothTransition} with no readiness check at
      * all, and a linear column cursor meant one deferred column would have stalled every later
      * one behind it (the exact same shape of bug {@link #stepSurfaceColumn} already had). Both are
-     * fixed the same way: {@code progress.interiorWork} ({@link RoundRobinWork}) sweeps past a
-     * column whose own next transition is border-blocked, leaving it pending (its own {@code
-     * interiorTransitionIndex} entry untouched -- never advanced, never dropped) and tries a
+     * fixed the same way: {@code progress.interiorWork} ({@link ColumnSweep}) sweeps past a
+     * column whose own next transition is border-blocked ({@code StepOutcome.DEFER}, its own
+     * per-column transition index untouched -- never advanced, never dropped) and tries a
      * DIFFERENT pending column instead, so safe progress continues while one specific edge is
      * unavailable, and the blocked column's transition is retried, in order, on a later sweep.
+     *
+     * <p>MINECRAFT-630 review (comment 58425/58426): this orchestration is {@link
+     * ColumnSweep#tryStep}, the exact production seam {@link ColumnSweepTest} fast-tests
+     * directly -- the step index {@code ColumnSweep} hands back on each call IS this column's own
+     * next transition index, so a fast test driving {@code tryStep} with a stand-in predicate is
+     * exercising the real orchestration, not a parallel reimplementation of it.
      */
     private static boolean stepInteriorColumn(ServerLevel level, ChunkPos pos, ChunkProgress progress) {
-        int attempts = progress.interiorWork.remainingCount();
-        for (int attempt = 0; attempt < attempts; attempt++) {
-            int col = progress.interiorWork.next();
+        return progress.interiorWork.tryStep((col, transitionIndex) -> {
             int dx = col / 16;
             int dz = col % 16;
             int x = pos.getMinBlockX() + dx;
             int z = pos.getMinBlockZ() + dz;
             List<Transition> own = progress.halo[dx + 1][dz + 1];
-            int transitionIndex = progress.interiorTransitionIndex[col];
             if (StructureBounds.containsAny(progress.structures, x, z) || transitionIndex >= own.size()) {
-                progress.interiorWork.markDone(col);
-                return true;
+                return ColumnSweep.StepOutcome.DONE;
             }
             @SuppressWarnings("unchecked")
             List<Transition>[][] around = new List[3][3];
@@ -814,16 +820,10 @@ public final class ChunkSmoothing {
                 }
             }
             boolean advanced = smoothTransition(level, pos, x, z, dx, dz, around, transitionIndex, own.get(transitionIndex));
-            if (!advanced) {
-                continue; // this column's own next transition would trigger Sable's own forcing fallback -- leave it pending, try a different column instead
-            }
-            progress.interiorTransitionIndex[col] = transitionIndex + 1;
-            if (progress.interiorTransitionIndex[col] >= own.size()) {
-                progress.interiorWork.markDone(col);
-            }
-            return true;
-        }
-        return false; // every remaining column's own next transition is currently border-blocked: no progress possible this call, resume later
+            // This column's own next transition would trigger Sable's own forcing fallback -- leave it
+            // pending, try a different column instead.
+            return advanced ? ColumnSweep.StepOutcome.ADVANCE : ColumnSweep.StepOutcome.DEFER;
+        });
     }
 
     /** Clamps a halo offset (-1..16) back into this chunk's own 0..15 range, for the unloaded-neighbour fallback. */

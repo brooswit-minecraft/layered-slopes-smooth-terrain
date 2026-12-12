@@ -126,3 +126,6 @@ bump: minor
   with no border dependency of their own. Each pass now sweeps past a not-yet-ready column and
   continues with a different one instead, so safe progress keeps happening while one specific edge
   is unavailable; the blocked column simply stays pending and is retried, in order, on a later sweep.
+- Changed: the surface and underground/overhang passes now share one orchestration for that
+  sweep-and-defer discipline, instead of each hand-rolling the same loop, so a fast test exercising
+  it is exercising the real production code both passes run, not a separate reimplementation of it.

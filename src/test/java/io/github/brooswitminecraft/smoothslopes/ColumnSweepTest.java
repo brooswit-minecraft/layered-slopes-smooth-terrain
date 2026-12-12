@@ -1,0 +1,140 @@
+package io.github.brooswitminecraft.smoothslopes;
+
+import java.util.HashSet;
+import java.util.Set;
+
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * MINECRAFT-630 review (comment 58425/58426): the explicitly required production-path regression
+ * for the underground/overhang pass's own border-write deferral -- {@link ColumnSweep} is the
+ * exact class {@code ChunkSmoothing.stepInteriorColumn} (and {@code stepSurfaceColumn}) delegate
+ * to, so this drives the real orchestration, not a reimplementation of it. The scenario named in
+ * review: a pending deep floor/ceiling write defers (no write, no advance), other lanes still
+ * make safe progress while it is pending, and once its own dependency becomes ready it resumes
+ * and completes exactly once.
+ */
+class ColumnSweepTest {
+
+    @Test
+    void aDeferredLaneIsNotAdvancedAndNotMarkedDone() {
+        ColumnSweep sweep = new ColumnSweep(3, lane -> 1);
+        boolean processed = sweep.tryStep((lane, step) -> ColumnSweep.StepOutcome.DEFER);
+        assertFalse(processed, "every lane deferred: no progress this call");
+        assertFalse(sweep.allDone());
+    }
+
+    @Test
+    void otherLanesMakeSafeProgressWhileOneSpecificLaneStaysPending() {
+        // Lane 0 simulates a deep floor/ceiling write whose own cross-chunk neighbour isn't ready
+        // yet; lanes 1 and 2 have no such dependency and must still complete.
+        ColumnSweep sweep = new ColumnSweep(3, lane -> 1);
+        Set<Integer> completed = new HashSet<>();
+        for (int call = 0; call < 2; call++) {
+            boolean processed = sweep.tryStep((lane, step) -> {
+                if (lane == 0) {
+                    return ColumnSweep.StepOutcome.DEFER;
+                }
+                completed.add(lane);
+                return ColumnSweep.StepOutcome.ADVANCE;
+            });
+            assertTrue(processed, "a ready lane must be found even while lane 0 is pending");
+        }
+        assertEquals(Set.of(1, 2), completed, "both non-dependent lanes must have completed");
+        assertFalse(sweep.allDone(), "lane 0's own deferred write must still be pending, not skipped");
+    }
+
+    @Test
+    void aPendingLaneThatBecomesReadyResumesAndCompletesExactlyOnce() {
+        boolean[] neighbourReady = { false };
+        ColumnSweep sweep = new ColumnSweep(1, lane -> 1);
+        int[] writes = { 0 };
+
+        boolean firstAttempt = sweep.tryStep((lane, step) -> {
+            if (!neighbourReady[0]) {
+                return ColumnSweep.StepOutcome.DEFER;
+            }
+            writes[0]++;
+            return ColumnSweep.StepOutcome.ADVANCE;
+        });
+        assertFalse(firstAttempt, "deferred: the neighbour isn't ready yet, so nothing was written");
+        assertEquals(0, writes[0]);
+        assertFalse(sweep.allDone());
+
+        neighbourReady[0] = true; // the chunk's own neighbour finishes loading on a later tick
+        boolean secondAttempt = sweep.tryStep((lane, step) -> {
+            if (!neighbourReady[0]) {
+                return ColumnSweep.StepOutcome.DEFER;
+            }
+            writes[0]++;
+            return ColumnSweep.StepOutcome.ADVANCE;
+        });
+        assertTrue(secondAttempt, "now ready: the deferred write must resume");
+        assertEquals(1, writes[0], "the write must happen EXACTLY once, not be dropped or duplicated");
+        assertTrue(sweep.allDone());
+
+        // A done lane is never swept again, so a further call must find nothing left to do.
+        boolean thirdAttempt = sweep.tryStep((lane, step) -> {
+            writes[0]++;
+            return ColumnSweep.StepOutcome.ADVANCE;
+        });
+        assertFalse(thirdAttempt);
+        assertEquals(1, writes[0], "a completed lane must never be processed a second time");
+    }
+
+    @Test
+    void aMultiStepLaneOnlyCompletesOnceEveryOneOfItsOwnStepsHasAdvanced() {
+        // Models a column with several cave transitions: must not be marked done after its FIRST
+        // transition, only after its LAST one.
+        ColumnSweep sweep = new ColumnSweep(1, lane -> 3);
+        int[] stepsRun = { 0 };
+        for (int i = 0; i < 2; i++) {
+            boolean processed = sweep.tryStep((lane, step) -> {
+                stepsRun[0]++;
+                return ColumnSweep.StepOutcome.ADVANCE;
+            });
+            assertTrue(processed);
+            assertFalse(sweep.allDone(), "must not be done before all 3 of its own steps have run");
+        }
+        boolean lastStep = sweep.tryStep((lane, step) -> {
+            stepsRun[0]++;
+            return ColumnSweep.StepOutcome.ADVANCE;
+        });
+        assertTrue(lastStep);
+        assertEquals(3, stepsRun[0]);
+        assertTrue(sweep.allDone(), "done only once every one of its own steps has advanced");
+    }
+
+    @Test
+    void aLaneReportingDoneSkipsAllItsRemainingStepsAtOnce() {
+        // Models a column inside a structure's footprint: no further step could ever do anything,
+        // so it is marked done in one call regardless of how many steps it would otherwise have had.
+        ColumnSweep sweep = new ColumnSweep(1, lane -> 5);
+        int[] calls = { 0 };
+        boolean processed = sweep.tryStep((lane, step) -> {
+            calls[0]++;
+            return ColumnSweep.StepOutcome.DONE;
+        });
+        assertTrue(processed);
+        assertEquals(1, calls[0], "DONE must finish the lane in exactly one call, not one per remaining step");
+        assertTrue(sweep.allDone());
+    }
+
+    @Test
+    void anAbortStopsTheWholeSweepEvenWithOtherReadyLanesRemaining() {
+        // Models a tick-wide shared budget running out: trying a different lane would not help.
+        ColumnSweep sweep = new ColumnSweep(3, lane -> 1);
+        int[] attemptsSeen = { 0 };
+        boolean processed = sweep.tryStep((lane, step) -> {
+            attemptsSeen[0]++;
+            return ColumnSweep.StepOutcome.ABORT;
+        });
+        assertFalse(processed);
+        assertEquals(1, attemptsSeen[0], "ABORT must stop immediately, never trying a different lane in the same call");
+        assertFalse(sweep.allDone());
+    }
+}

@@ -6,9 +6,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 
 import org.junit.jupiter.api.Test;
 
@@ -182,5 +185,86 @@ class SmoothSlopesListenerDrainTest {
                 "exactly the inspection bound's worth was polled and parked this tick");
         assertEquals(1000 - SmoothSlopesListener.MAX_CHUNKS_INSPECTED_PER_TICK, queue.size(),
                 "the rest of the backlog is untouched, left on the active queue for a later tick");
+    }
+
+    /**
+     * MINECRAFT-630 review: {@code step} (standing in for {@link ChunkSmoothing#smooth}) is itself
+     * now budgeted/resumable -- it can return {@code false} ("not yet done") and needs to be called
+     * again. {@link SmoothSlopesListener#drainWithDeferredResume} is what guarantees that "again"
+     * means a genuinely later call (modelling a later tick), never a second call to {@code step}
+     * for the same item within the one {@link SmoothSlopesListener#drain} pass that started it --
+     * these two tests are the yield and eventual-completion properties that matters for.
+     */
+    @Test
+    void aNotDoneItemIsNeverResumedWithinTheSameDrainCallThatStartedIt() {
+        Deque<Integer> queue = new ArrayDeque<>(List.of(1));
+        Map<Integer, Integer> slicesLeft = new HashMap<>(Map.of(1, 5));
+        List<Integer> stepCalls = new ArrayList<>();
+        Function<Integer, Boolean> step = item -> {
+            stepCalls.add(item);
+            int remaining = slicesLeft.merge(item, -1, Integer::sum);
+            return remaining <= 0;
+        };
+
+        // maxProcessed/maxInspected (16/64) are both far larger than the 1 queued item, so if this
+        // were a bug like plain drain() with a same-queue re-add, the not-done item would simply be
+        // polled again and again until it finished -- all inside this one call.
+        int processed = SmoothSlopesListener.drainWithDeferredResume(queue, 16, 64, always -> true, step,
+                item -> { throw new AssertionError("nothing should be deferred here"); });
+
+        assertEquals(1, stepCalls.size(), "a not-done item must be stepped at most once per call, never re-polled in the same call");
+        assertEquals(1, processed, "the item IS counted as processed this call, even though its own work isn't finished");
+        assertEquals(List.of(1), new ArrayList<>(queue), "the unfinished item must requeue for a LATER call, not vanish");
+    }
+
+    @Test
+    void repeatedLaterCallsEventuallyFinishAMultiSliceItem() {
+        Deque<Integer> queue = new ArrayDeque<>(List.of(1));
+        int[] slicesLeft = {5};
+        List<Integer> stepCalls = new ArrayList<>();
+        Function<Integer, Boolean> step = item -> {
+            stepCalls.add(item);
+            slicesLeft[0]--;
+            return slicesLeft[0] <= 0;
+        };
+
+        int ticks = 0;
+        while (!queue.isEmpty()) {
+            SmoothSlopesListener.drainWithDeferredResume(queue, 16, 64, always -> true, step,
+                    item -> { throw new AssertionError("nothing should be deferred here"); });
+            ticks++;
+            if (ticks > 100) {
+                throw new AssertionError("never finished");
+            }
+        }
+        assertEquals(5, ticks, "exactly one slice of this single pending item's work per tick");
+        assertEquals(5, stepCalls.size());
+    }
+
+    @Test
+    void independentItemsEachResumeAtTheirOwnPaceWithoutStarvingOrDroppingEachOther() {
+        Deque<Integer> queue = new ArrayDeque<>(List.of(1, 2, 3));
+        Map<Integer, Integer> slicesLeft = new HashMap<>(Map.of(1, 1, 2, 3, 3, 2));
+        List<Integer> finishedInOrder = new ArrayList<>();
+        Function<Integer, Boolean> step = item -> {
+            int remaining = slicesLeft.merge(item, -1, Integer::sum);
+            boolean done = remaining <= 0;
+            if (done) {
+                finishedInOrder.add(item);
+            }
+            return done;
+        };
+
+        int ticks = 0;
+        while (!queue.isEmpty()) {
+            SmoothSlopesListener.drainWithDeferredResume(queue, 16, 64, always -> true, step,
+                    item -> { throw new AssertionError("nothing should be deferred here"); });
+            ticks++;
+            if (ticks > 100) {
+                throw new AssertionError("never finished");
+            }
+        }
+        assertEquals(List.of(1, 3, 2), finishedInOrder, "1 finishes after its only slice, 3 after its 2nd, 2 after its 3rd");
+        assertEquals(3, ticks, "bounded by the slowest item's own slice count");
     }
 }

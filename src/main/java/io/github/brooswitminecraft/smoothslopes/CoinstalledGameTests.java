@@ -3,11 +3,14 @@ package io.github.brooswitminecraft.smoothslopes;
 import io.github.brooswitminecraft.layeredslopes.LayeredBlock;
 import io.github.brooswitminecraft.layeredslopes.LayeredSlopesMod;
 
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.Registry;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.gametest.framework.GameTest;
 import net.minecraft.gametest.framework.GameTestHelper;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraft.world.level.levelgen.structure.BuiltinStructures;
 import net.minecraft.world.level.levelgen.structure.Structure;
@@ -59,6 +62,52 @@ public final class CoinstalledGameTests {
                 "the real inflation must be exactly 12 blocks on each side, per Structure.adjustBoundingBox");
         helper.assertTrue(mineshaftAdjusted.equals(piece),
                 "a mineshaft declares no terrain adaptation, so adjustBoundingBox must be a true no-op");
+        helper.succeed();
+    }
+
+    /**
+     * MINECRAFT-630 review: a production-path regression for the no-load-path fix. {@code
+     * ChunkSmoothing.loadedChunkOrNull} is the exact method {@code stepHaloColumn} and {@code
+     * startChunk}'s border reads now resolve a neighbour chunk through -- the earlier bug was a
+     * {@code hasChunk} check followed by a SEPARATE, force-capable {@code level.getBlockState}/
+     * {@code getChunk} call, which a pure unit test (no real level) cannot exercise at all. This
+     * calls the real method, against a real {@link ServerLevel}, on a chunk coordinate this
+     * GameTest world never touches, and proves it both returns {@code null} for a genuinely
+     * unloaded chunk AND never forces that chunk to load as a side effect of merely checking --
+     * the exact regression a forcing read (like the old {@code hasChunk}-then-{@code
+     * getBlockState} pair) would fail.
+     */
+    @GameTest(template = "flat_platform")
+    public static void loadedChunkOrNullNeverForcesAChunkToLoad(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        // Far enough from this GameTest's own tiny structure area that nothing in this boot --
+        // worldgen, the structure's own placement, or anything else -- ever touches it.
+        int farChunkX = 100_000;
+        int farChunkZ = 100_000;
+        helper.assertFalse(level.hasChunk(farChunkX, farChunkZ), "sanity: the far chunk must start unloaded");
+
+        ChunkAccess result = ChunkSmoothing.loadedChunkOrNull(level, farChunkX, farChunkZ);
+
+        helper.assertTrue(result == null, "loadedChunkOrNull must return null for a chunk that isn't loaded");
+        helper.assertFalse(level.hasChunk(farChunkX, farChunkZ),
+                "the far chunk must STILL be unloaded after the call -- checking it must never force it to load");
+        helper.succeed();
+    }
+
+    /** The companion positive case: a chunk that IS loaded (this test's own structure chunk) must resolve to a real, readable reference. */
+    @GameTest(template = "flat_platform")
+    public static void loadedChunkOrNullResolvesAnAlreadyLoadedChunkToTheRealOne(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        BlockPos origin = helper.absolutePos(BlockPos.ZERO);
+        int chunkX = origin.getX() >> 4;
+        int chunkZ = origin.getZ() >> 4;
+        helper.assertTrue(level.hasChunk(chunkX, chunkZ), "sanity: this test's own structure chunk must already be loaded");
+
+        ChunkAccess result = ChunkSmoothing.loadedChunkOrNull(level, chunkX, chunkZ);
+
+        helper.assertTrue(result != null, "loadedChunkOrNull must resolve an already-loaded chunk, not return null");
+        helper.assertTrue(result.getBlockState(origin).equals(level.getBlockState(origin)),
+                "the resolved chunk must read the same real block state the level itself reports");
         helper.succeed();
     }
 }

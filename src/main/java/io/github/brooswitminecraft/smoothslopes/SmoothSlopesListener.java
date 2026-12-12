@@ -1,11 +1,14 @@
 package io.github.brooswitminecraft.smoothslopes;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Predicate;
 
 import net.minecraft.server.level.ServerLevel;
@@ -97,8 +100,27 @@ public final class SmoothSlopesListener {
             return;
         }
         Set<ChunkPos> deferred = DEFERRED.computeIfAbsent(serverLevel, l -> ConcurrentHashMap.newKeySet());
-        drain(queue, MAX_CHUNKS_PER_TICK, MAX_CHUNKS_INSPECTED_PER_TICK,
-                pos -> serverLevel.hasChunk(pos.x, pos.z),
+        // MINECRAFT-630 review: resets this level's shared surface-write budget ONCE per tick,
+        // before draining -- every chunk drained below shares that one allotment, so the
+        // aggregate cost of however many of them are ready this tick (up to MAX_CHUNKS_PER_TICK)
+        // stays bounded, not just any one chunk's own share of it. See ChunkSmoothing.beginTick's
+        // own doc.
+        ChunkSmoothing.beginTick(serverLevel);
+        // MINECRAFT-630: ChunkSmoothing.smooth is itself now budgeted and resumable -- a chunk whose
+        // underground pass isn't finished yet returns false and must wait for a genuinely LATER tick
+        // to continue (not DEFERRED, which is only for a chunk that unloaded; see
+        // drainWithDeferredResume for why it isn't simply re-added to this same active queue).
+        //
+        // MINECRAFT-630 review (comment 58239): this used to gate on serverLevel.hasChunk, which
+        // internally forces/waits on FULL promotion AND treats "loaded but not yet FULL" the same
+        // as "genuinely unloaded" -- a freshly generated chunk whose own Load event fired before
+        // FULL (NeoForge explicitly permits this) could fail that check on its very first attempt
+        // and get stranded in DEFERRED forever, since nothing reloads a chunk that never unloaded.
+        // ChunkSmoothing.mightBeLoaded only asks "is this still a live position at all" -- "not
+        // FULL yet" is left for smooth's own startChunk to retry on a later tick, the same way it
+        // already retries any other not-done-yet chunk, never parked in DEFERRED for that reason.
+        drainWithDeferredResume(queue, MAX_CHUNKS_PER_TICK, MAX_CHUNKS_INSPECTED_PER_TICK,
+                pos -> ChunkSmoothing.mightBeLoaded(serverLevel, pos.x, pos.z),
                 pos -> ChunkSmoothing.smooth(serverLevel, pos),
                 deferred::add);
     }
@@ -107,6 +129,7 @@ public final class SmoothSlopesListener {
         if (event.getLevel() instanceof ServerLevel serverLevel) {
             PENDING.remove(serverLevel);
             DEFERRED.remove(serverLevel);
+            ChunkSmoothing.forgetLevel(serverLevel);
         }
     }
 
@@ -142,6 +165,31 @@ public final class SmoothSlopesListener {
                 defer.accept(item);
             }
         }
+        return processed;
+    }
+
+    /**
+     * MINECRAFT-630 review: {@code step} may now be budgeted/resumable itself ({@link
+     * ChunkSmoothing#smooth}, returning {@code false} for "not yet done"). A not-done item must
+     * resume on a genuinely LATER call to this method -- modelling a later tick -- never within
+     * THIS one: simply re-adding it to {@code queue} mid-{@link #drain} would let it be polled
+     * again immediately (if the active queue happens to be otherwise short enough), finishing an
+     * arbitrarily long piece of work in a single tick after all, exactly the risk budgeting it
+     * was for. So not-done items are collected separately here and appended to {@code queue} only
+     * after {@link #drain} has fully returned, guaranteeing they are not visible to polling again
+     * until the next call.
+     *
+     * @return how many items were actually processed (same meaning as {@link #drain}'s own return)
+     */
+    static <T> int drainWithDeferredResume(Deque<T> queue, int maxProcessed, int maxInspected, Predicate<T> isReady,
+            Function<T, Boolean> step, Consumer<T> defer) {
+        List<T> resumeOnALaterCall = new ArrayList<>();
+        int processed = drain(queue, maxProcessed, maxInspected, isReady, item -> {
+            if (!step.apply(item)) {
+                resumeOnALaterCall.add(item);
+            }
+        }, defer);
+        queue.addAll(resumeOnALaterCall);
         return processed;
     }
 }

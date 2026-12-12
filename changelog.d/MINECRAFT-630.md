@@ -109,3 +109,16 @@ bump: minor
   mod's own reliable non-forcing lookup, that every adjacent chunk their own write could cause Sable
   to look at is already loaded; if not, that column's write defers to a later tick, the same as any
   other not-yet-ready dependency, instead of writing and letting Sable force the load.
+- Fixed: that border-readiness check only confirmed a neighbour chunk had finished GENERATING, not
+  whether Sable's own fast path (which checks a different, ticket-level-driven signal) would
+  actually hit -- the two can disagree under ticket churn, in which case Sable's own fast path still
+  misses and forces its own load regardless of what this mod found. Readiness now requires both
+  signals together before treating a border write as safe.
+- Fixed: the underground/overhang pass's own border writes had no readiness check at all, entering
+  the identical Sable hook the surface pass's check already guarded against -- now gated the same
+  way, deferring that one transition (unwritten, un-advanced) rather than writing straight through.
+- Fixed: a single border column whose own write wasn't ready used to stall every other column behind
+  it for the rest of that call, in both the surface and underground/overhang passes, even columns
+  with no border dependency of their own. Each pass now sweeps past a not-yet-ready column and
+  continues with a different one instead, so safe progress keeps happening while one specific edge
+  is unavailable; the blocked column simply stays pending and is retried, in order, on a later sweep.

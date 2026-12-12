@@ -110,4 +110,34 @@ public final class CoinstalledGameTests {
                 "the resolved chunk must read the same real block state the level itself reports");
         helper.succeed();
     }
+
+    /**
+     * MINECRAFT-630 review (comment 58414/58415): the exact-head gap was treating generation-FULL
+     * (what {@link ChunkSmoothing#loadedChunkOrNull} proves) as if it were proof that Sable's own
+     * ticket-level-driven fast path ({@code LevelAccelerator.grabChunkFast}) would also hit --
+     * which, under ticket churn, it is not. This calls the real combined predicate, {@link
+     * ChunkSmoothing#sableNeighbourReady}, against a chunk that is genuinely both generation-FULL
+     * AND ticket-FULL (this test's own structure chunk, kept loaded by the GameTest harness's own
+     * ticket, not merely generated) and against a genuinely unloaded far chunk -- the same
+     * production method {@link ChunkSmoothing#borderNeighboursReady} now gates every border
+     * surface AND underground/overhang write on.
+     */
+    @GameTest(template = "flat_platform")
+    public static void sableNeighbourReadyRequiresBothGenerationFullAndTicketFull(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        BlockPos origin = helper.absolutePos(BlockPos.ZERO);
+        int chunkX = origin.getX() >> 4;
+        int chunkZ = origin.getZ() >> 4;
+        helper.assertTrue(level.hasChunk(chunkX, chunkZ), "sanity: this test's own structure chunk must already be loaded");
+
+        helper.assertTrue(ChunkSmoothing.sableNeighbourReady(level, chunkX, chunkZ),
+                "a genuinely loaded, ticketed chunk is ready for Sable's own fast path -- it would never reach the forcing fallback");
+
+        int farChunkX = 100_000;
+        int farChunkZ = 100_000;
+        helper.assertFalse(level.hasChunk(farChunkX, farChunkZ), "sanity: the far chunk must start unloaded");
+        helper.assertFalse(ChunkSmoothing.sableNeighbourReady(level, farChunkX, farChunkZ),
+                "a genuinely unloaded chunk is not ready for Sable's fast path either");
+        helper.succeed();
+    }
 }

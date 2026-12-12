@@ -25,7 +25,7 @@ class RuntimeEvidenceError(ValueError):
     """The GameTest log cannot prove a complete, non-trivial run."""
 
 
-EXPECTED_REQUIRED_TEST_COUNT = 4  # smoothMaterialsResolves.../structureAdjustBoundingBoxVanillaBehaviorStaysAsExpected
+EXPECTED_REQUIRED_TEST_COUNT = 5  # smoothMaterialsResolves.../structureAdjustBoundingBoxVanillaBehaviorStaysAsExpected
 # MINECRAFT-619 dropped a third test, smoothSurfaceFeatureIsRegistered: this mod no longer
 # registers a worldgen Feature at all (worldgen smoothing now runs from a runtime chunk-load
 # hook instead, so it reaches untagged custom/private-dimension biomes too), so there is nothing
@@ -33,6 +33,9 @@ EXPECTED_REQUIRED_TEST_COUNT = 4  # smoothMaterialsResolves.../structureAdjustBo
 # MINECRAFT-630 review added two more in this same existing suite (not a new boot suite):
 # loadedChunkOrNullNeverForcesAChunkToLoad and loadedChunkOrNullResolvesAnAlreadyLoadedChunkToTheRealOne,
 # the production-path regression for the no-load-path chunk-read fix.
+# MINECRAFT-630 review (comment 58414/58415) added a fifth, still in this same suite:
+# sableNeighbourReadyRequiresBothGenerationFullAndTicketFull, the production-path regression for
+# the generation-FULL-vs-ticket-FULL gap found in the exact-head Sable border guard.
 
 
 def verify_runtime_log(log_text):

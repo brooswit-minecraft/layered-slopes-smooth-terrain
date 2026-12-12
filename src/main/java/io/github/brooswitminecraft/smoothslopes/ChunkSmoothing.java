@@ -212,8 +212,12 @@ public final class ChunkSmoothing {
         @SuppressWarnings("unchecked")
         final List<Transition>[][] halo = new List[HALO_SIZE][HALO_SIZE];
 
-        // Surface cursor (phase 0): surfaceColumn in [0, CHUNK_COLUMNS]; == CHUNK_COLUMNS means done.
-        int surfaceColumn;
+        // Surface cursor (phase 0): a round-robin sweep over all CHUNK_COLUMNS columns (see
+        // RoundRobinWork), not a linear 0..255 walk -- a column whose own write would risk
+        // Sable's forcing fallback (see borderNeighboursReady) is left PENDING and the sweep
+        // moves on to a different column instead, so one blocked border column never stalls
+        // every other column behind it (MINECRAFT-630 review, comment 58414/58415).
+        final RoundRobinWork surfaceWork = new RoundRobinWork(CHUNK_COLUMNS);
 
         // Halo-scan cursor (phase A): haloColumn in [0, HALO_COLUMNS]; haloColumn == HALO_COLUMNS means phase A is done.
         // haloScan is null exactly when haloColumn's own scan has not started yet. Every column's
@@ -223,10 +227,13 @@ public final class ChunkSmoothing {
         int haloColumn;
         HaloColumnScan.State haloScan;
 
-        // Interior-smoothing cursor (phase B, only advances once phase A is fully done): interiorColumn
-        // in [0, CHUNK_COLUMNS]; transitionIndex is this column's own next transition to smooth.
-        int interiorColumn;
-        int transitionIndex;
+        // Interior-smoothing cursor (phase B, only advances once phase A is fully done): same
+        // round-robin/skip discipline as surfaceWork, now ALSO guarded against Sable's forcing
+        // fallback at a border column's own real write (see smoothTransition). Each column keeps
+        // ITS OWN next-transition index -- not one shared scalar -- since columns are no longer
+        // necessarily finished in index order.
+        final RoundRobinWork interiorWork = new RoundRobinWork(CHUNK_COLUMNS);
+        final int[] interiorTransitionIndex = new int[CHUNK_COLUMNS];
 
         ChunkProgress(int[][] natural, List<StructureBounds> structures) {
             this.natural = natural;
@@ -234,7 +241,7 @@ public final class ChunkSmoothing {
         }
 
         boolean surfaceDone() {
-            return surfaceColumn >= CHUNK_COLUMNS;
+            return surfaceWork.allDone();
         }
 
         boolean haloDone() {
@@ -242,7 +249,7 @@ public final class ChunkSmoothing {
         }
 
         boolean done() {
-            return surfaceDone() && haloDone() && interiorColumn >= CHUNK_COLUMNS;
+            return surfaceDone() && haloDone() && interiorWork.allDone();
         }
     }
 
@@ -402,7 +409,9 @@ public final class ChunkSmoothing {
             } else if (!progress.haloDone()) {
                 stepHaloColumn(level, pos, progress);
             } else {
-                stepInteriorColumn(level, pos, progress);
+                if (!stepInteriorColumn(level, pos, progress)) {
+                    break; // every remaining interior column's own next transition is currently border-blocked; resume later
+                }
             }
         }
     }
@@ -452,75 +461,121 @@ public final class ChunkSmoothing {
      * mod's own neighbour reads, now extended to a neighbour SABLE itself would need. Only checked
      * when a real write (cost {@code > 0}) would actually happen, since {@code handleBlockChange}
      * only fires when the chunk's own write genuinely changes something.
+     *
+     * <p>MINECRAFT-630 review (comment 58414/58415): a linear 0..255 cursor meant a single
+     * border-blocked column stalled EVERY later column behind it for the whole call, even columns
+     * that have no border dependency at all and could have written immediately. {@code
+     * progress.surfaceWork} ({@link RoundRobinWork}) instead sweeps past a border-blocked column
+     * (leaving it pending, never marking it done) and tries a DIFFERENT pending column within the
+     * same call -- so safe, non-border progress continues while one specific edge is unavailable,
+     * and the blocked column is simply found again on a later sweep, same "defer, never skip"
+     * discipline as every other not-yet-ready dependency in this file. Only a genuinely exhausted
+     * tick-wide write budget (shared across every chunk, not this column alone) still stops the
+     * whole call outright -- trying a different column wouldn't help there, since the budget that
+     * blocked this one blocks every other cost-{@code >0} column too.
      */
     private static boolean stepSurfaceColumn(ServerLevel level, LevelChunk chunk, ChunkPos pos, ChunkProgress progress, TickWriteBudget tickBudget) {
-        int dx = progress.surfaceColumn / 16;
-        int dz = progress.surfaceColumn % 16;
-        int x = pos.getMinBlockX() + dx;
-        int z = pos.getMinBlockZ() + dz;
-        if (StructureBounds.containsAny(progress.structures, x, z)) {
-            progress.surfaceColumn++; // inside a structure's footprint: no writes possible, free to advance regardless of budget
+        int attempts = progress.surfaceWork.remainingCount();
+        for (int attempt = 0; attempt < attempts; attempt++) {
+            int col = progress.surfaceWork.next();
+            int dx = col / 16;
+            int dz = col % 16;
+            int x = pos.getMinBlockX() + dx;
+            int z = pos.getMinBlockZ() + dz;
+            if (StructureBounds.containsAny(progress.structures, x, z)) {
+                progress.surfaceWork.markDone(col); // inside a structure's footprint: no writes possible, free to advance regardless of budget
+                return true;
+            }
+            int[][] around = new int[3][3];
+            for (int a = 0; a < 3; a++) {
+                for (int b = 0; b < 3; b++) {
+                    around[a][b] = progress.natural[dx + a][dz + b];
+                }
+            }
+            int surface = around[1][1]; // top of the highest solid block
+            BlockPos top = new BlockPos(x, surface - 1, z);
+            BlockState topState = chunk.getBlockState(top);
+            // A thin snow layer is resolved directly to the mod's layered-snow block rather than through
+            // SmoothMaterials, which only maps base blocks for this worldgen-only lookup: registering it
+            // there would make every thin snow layer look like a generic base block instead of the special
+            // case it is.
+            boolean isSnow = topState.is(Blocks.SNOW);
+            LayeredBlock layered = isSnow ? LayeredSlopesMod.LAYERED_SNOW_BLOCK.get() : SmoothMaterials.layeredFor(topState.getBlock());
+            SmoothColumnRules.TopKind kind = layered == null ? SmoothColumnRules.TopKind.NONE
+                    : isSnow ? SmoothColumnRules.TopKind.SNOW
+                    : topState.is(Blocks.GRASS_BLOCK) || topState.is(Blocks.MYCELIUM) || topState.is(Blocks.PODZOL) ? SmoothColumnRules.TopKind.GRASSY
+                    : SmoothColumnRules.TopKind.PLAIN;
+            boolean coverIsAir = chunk.getBlockState(top.above()).isAir();
+            boolean belowOccludes = chunk.getBlockState(top.below()).canOcclude();
+            SurfaceSmoother.Cell cell = SurfaceSmoother.cellOf(SurfaceSmoother.target(around));
+            SmoothColumnRules.Plan plan = SmoothColumnRules.plan(kind, coverIsAir, belowOccludes, surface, cell);
+
+            int cost = surfaceWriteCost(plan.outcome());
+            if (!tickBudget.canAfford(cost) || !tickBudget.timeRemains(System.nanoTime())) {
+                return false; // this column's WHOLE operation (including a two-write rise+conversion) must wait, never half-applied -- and so must every other cost->0 column this tick
+            }
+            if (cost > 0 && !borderNeighboursReady(level, pos, dx, dz)) {
+                continue; // THIS column's own write would trigger Sable's own forcing fallback -- leave it pending, try a different column instead
+            }
+            applySurfacePlan(level, chunk, top, layered, plan);
+            tickBudget.consume(cost);
+            progress.surfaceWork.markDone(col);
             return true;
         }
-        int[][] around = new int[3][3];
-        for (int a = 0; a < 3; a++) {
-            for (int b = 0; b < 3; b++) {
-                around[a][b] = progress.natural[dx + a][dz + b];
-            }
-        }
-        int surface = around[1][1]; // top of the highest solid block
-        BlockPos top = new BlockPos(x, surface - 1, z);
-        BlockState topState = chunk.getBlockState(top);
-        // A thin snow layer is resolved directly to the mod's layered-snow block rather than through
-        // SmoothMaterials, which only maps base blocks for this worldgen-only lookup: registering it
-        // there would make every thin snow layer look like a generic base block instead of the special
-        // case it is.
-        boolean isSnow = topState.is(Blocks.SNOW);
-        LayeredBlock layered = isSnow ? LayeredSlopesMod.LAYERED_SNOW_BLOCK.get() : SmoothMaterials.layeredFor(topState.getBlock());
-        SmoothColumnRules.TopKind kind = layered == null ? SmoothColumnRules.TopKind.NONE
-                : isSnow ? SmoothColumnRules.TopKind.SNOW
-                : topState.is(Blocks.GRASS_BLOCK) || topState.is(Blocks.MYCELIUM) || topState.is(Blocks.PODZOL) ? SmoothColumnRules.TopKind.GRASSY
-                : SmoothColumnRules.TopKind.PLAIN;
-        boolean coverIsAir = chunk.getBlockState(top.above()).isAir();
-        boolean belowOccludes = chunk.getBlockState(top.below()).canOcclude();
-        SurfaceSmoother.Cell cell = SurfaceSmoother.cellOf(SurfaceSmoother.target(around));
-        SmoothColumnRules.Plan plan = SmoothColumnRules.plan(kind, coverIsAir, belowOccludes, surface, cell);
-
-        int cost = surfaceWriteCost(plan.outcome());
-        if (!tickBudget.canAfford(cost) || !tickBudget.timeRemains(System.nanoTime())) {
-            return false; // this column's WHOLE operation (including a two-write rise+conversion) must wait, never half-applied
-        }
-        if (cost > 0 && !borderNeighboursReady(level, pos, dx, dz)) {
-            return false; // a real write here would trigger Sable's own forcing fallback for an unready cross-chunk neighbour -- defer, don't force it ourselves
-        }
-        applySurfacePlan(level, chunk, top, layered, plan);
-        tickBudget.consume(cost);
-        progress.surfaceColumn++;
-        return true;
+        return false; // every remaining column is currently border-blocked: no progress possible this call, resume later
     }
 
     /**
      * @return whether every ADJACENT chunk Sable's own {@code VoxelNeighborhoodState.getState}
      *         would need to resolve for a real write at this chunk's own column {@code (dx, dz)}
-     *         is already loaded (see {@link #stepSurfaceColumn}'s own note) -- always {@code true}
-     *         for a non-border column, since none of its 6 face-adjacent neighbours leave this
-     *         chunk. Never forces anything itself: {@link #loadedChunkOrNull} is the same
-     *         non-waiting lookup every other neighbour read in this file already uses.
+     *         is already loaded AND ready for SABLE's OWN fast path to resolve it (see {@link
+     *         #sableNeighbourReady}) -- always {@code true} for a non-border column, since none of
+     *         its 6 face-adjacent neighbours leave this chunk. Never forces or waits on anything
+     *         itself.
+     *
+     * <p>Called by {@link #stepSurfaceColumn} for the surface pass and {@link #smoothTransition}
+     * for the underground/overhang pass -- the identical guard, since both write through the same
+     * {@code LevelChunk.setBlockState} path Sable's mixin wraps, and a column at a chunk edge is a
+     * chunk edge regardless of which pass reaches it.
      */
     private static boolean borderNeighboursReady(ServerLevel level, ChunkPos pos, int dx, int dz) {
-        if (dx == 0 && loadedChunkOrNull(level, pos.x - 1, pos.z) == null) {
+        if (dx == 0 && !sableNeighbourReady(level, pos.x - 1, pos.z)) {
             return false;
         }
-        if (dx == 15 && loadedChunkOrNull(level, pos.x + 1, pos.z) == null) {
+        if (dx == 15 && !sableNeighbourReady(level, pos.x + 1, pos.z)) {
             return false;
         }
-        if (dz == 0 && loadedChunkOrNull(level, pos.x, pos.z - 1) == null) {
+        if (dz == 0 && !sableNeighbourReady(level, pos.x, pos.z - 1)) {
             return false;
         }
-        if (dz == 15 && loadedChunkOrNull(level, pos.x, pos.z + 1) == null) {
+        if (dz == 15 && !sableNeighbourReady(level, pos.x, pos.z + 1)) {
             return false;
         }
         return true;
+    }
+
+    /**
+     * MINECRAFT-630 review (comment 58414/58415, exact-head gap): {@link #loadedChunkOrNull} alone
+     * checks GENERATION FULL -- the stable signal this mod's own reads rely on -- but Sable 2.0.5's
+     * own fast path ({@code LevelAccelerator.grabChunkFast}) checks a DIFFERENT, TICKET-LEVEL-
+     * driven signal ({@code ChunkHolder.getFullChunkFuture()}): a chunk can be generation-FULL
+     * while that ticket-level future is still incomplete (ticket churn), in which case Sable's own
+     * fast path still misses and falls back to its forcing load regardless of what THIS mod found.
+     * So "ready" here means BOTH signals, delegated to the pure, fast-testable {@link
+     * SableReadiness#ready}. {@code CompletableFuture.isDone()} never blocks and never rethrows for
+     * an exceptional/cancelled completion (unlike {@code getNow}/{@code join}), so no {@link
+     * NonBlockingRead} guard is needed for that one peek. Package-private (not {@code private})
+     * specifically so {@link CoinstalledGameTests} can call this exact method directly as a
+     * production-path regression, same as {@link #loadedChunkOrNull}.
+     */
+    static boolean sableNeighbourReady(ServerLevel level, int chunkX, int chunkZ) {
+        ChunkHolder holder = level.getChunkSource().chunkMap.getVisibleChunkIfPresent(ChunkPos.asLong(chunkX, chunkZ));
+        if (holder == null) {
+            return false;
+        }
+        boolean generationFull = NonBlockingRead.orNullOnExceptionalCompletion(() -> holder.getChunkIfPresent(ChunkStatus.FULL)) instanceof LevelChunk;
+        boolean ticketFullComplete = holder.getFullChunkFuture().isDone();
+        return SableReadiness.ready(generationFull, ticketFullComplete);
     }
 
     /**
@@ -715,27 +770,54 @@ public final class ChunkSmoothing {
      * column's own already-cached transitions (or, for a column inside a structure's footprint or
      * with no transitions left, advances straight to the next column -- both still count as one
      * step, matching {@link #stepSurfaceColumn}'s own structure-footprint short-circuit).
+     *
+     * @return whether a column was actually finished or advanced this call; {@code false} means
+     *         every remaining column's own next transition is currently border-blocked (see
+     *         {@link #smoothTransition}), and the caller must stop this call's interior phase
+     *         entirely rather than mark anything done
+     *
+     * <p>MINECRAFT-630 review (comment 58414/58415): the underground/overhang pass's own border
+     * writes used to go straight through {@link #smoothTransition} with no readiness check at
+     * all, and a linear column cursor meant one deferred column would have stalled every later
+     * one behind it (the exact same shape of bug {@link #stepSurfaceColumn} already had). Both are
+     * fixed the same way: {@code progress.interiorWork} ({@link RoundRobinWork}) sweeps past a
+     * column whose own next transition is border-blocked, leaving it pending (its own {@code
+     * interiorTransitionIndex} entry untouched -- never advanced, never dropped) and tries a
+     * DIFFERENT pending column instead, so safe progress continues while one specific edge is
+     * unavailable, and the blocked column's transition is retried, in order, on a later sweep.
      */
-    private static void stepInteriorColumn(ServerLevel level, ChunkPos pos, ChunkProgress progress) {
-        int dx = progress.interiorColumn / 16;
-        int dz = progress.interiorColumn % 16;
-        int x = pos.getMinBlockX() + dx;
-        int z = pos.getMinBlockZ() + dz;
-        List<Transition> own = progress.halo[dx + 1][dz + 1];
-        if (StructureBounds.containsAny(progress.structures, x, z) || progress.transitionIndex >= own.size()) {
-            progress.interiorColumn++;
-            progress.transitionIndex = 0;
-            return;
-        }
-        @SuppressWarnings("unchecked")
-        List<Transition>[][] around = new List[3][3];
-        for (int a = 0; a < 3; a++) {
-            for (int b = 0; b < 3; b++) {
-                around[a][b] = progress.halo[dx + a][dz + b];
+    private static boolean stepInteriorColumn(ServerLevel level, ChunkPos pos, ChunkProgress progress) {
+        int attempts = progress.interiorWork.remainingCount();
+        for (int attempt = 0; attempt < attempts; attempt++) {
+            int col = progress.interiorWork.next();
+            int dx = col / 16;
+            int dz = col % 16;
+            int x = pos.getMinBlockX() + dx;
+            int z = pos.getMinBlockZ() + dz;
+            List<Transition> own = progress.halo[dx + 1][dz + 1];
+            int transitionIndex = progress.interiorTransitionIndex[col];
+            if (StructureBounds.containsAny(progress.structures, x, z) || transitionIndex >= own.size()) {
+                progress.interiorWork.markDone(col);
+                return true;
             }
+            @SuppressWarnings("unchecked")
+            List<Transition>[][] around = new List[3][3];
+            for (int a = 0; a < 3; a++) {
+                for (int b = 0; b < 3; b++) {
+                    around[a][b] = progress.halo[dx + a][dz + b];
+                }
+            }
+            boolean advanced = smoothTransition(level, pos, x, z, dx, dz, around, transitionIndex, own.get(transitionIndex));
+            if (!advanced) {
+                continue; // this column's own next transition would trigger Sable's own forcing fallback -- leave it pending, try a different column instead
+            }
+            progress.interiorTransitionIndex[col] = transitionIndex + 1;
+            if (progress.interiorTransitionIndex[col] >= own.size()) {
+                progress.interiorWork.markDone(col);
+            }
+            return true;
         }
-        smoothTransition(level, x, z, around, progress.transitionIndex, own.get(progress.transitionIndex));
-        progress.transitionIndex++;
+        return false; // every remaining column's own next transition is currently border-blocked: no progress possible this call, resume later
     }
 
     /** Clamps a halo offset (-1..16) back into this chunk's own 0..15 range, for the unloaded-neighbour fallback. */
@@ -895,9 +977,23 @@ public final class ChunkSmoothing {
      * transition of the same kind at a comparable depth (see {@link CaveTransitionMath}).
      * {@code transitionsAround[a][b]} is column {@code (x+a-1, z+b-1)}'s own (already fully
      * computed) transition list.
+     *
+     * @return whether this transition was fully handled (nothing to write, or written) and the
+     *         caller may advance past it; {@code false} means a real write here would reach
+     *         Sable's own forcing fallback for an unready cross-chunk neighbour -- this exact
+     *         transition is deferred, UNWRITTEN and un-advanced, for a later retry
+     *
+     * <p>MINECRAFT-630 review (comment 58414/58415): this pass used to write straight through
+     * {@link #set} with no readiness check at all, even at a column on this chunk's own edge --
+     * entering the identical {@code LevelChunk.setBlockState -> Sable handleBlockChange ->
+     * VoxelNeighborhoodState -> grabChunkFast} path the surface pass's {@link #stepSurfaceColumn}
+     * already guards, just unguarded here. The BLOCKED/UNCHANGED outcomes are checked first and
+     * always "advance" (there is nothing to write, so nothing for Sable to react to, so no
+     * neighbour dependency exists at all); only once a real write is about to happen is {@link
+     * #borderNeighboursReady} consulted, and only for a column actually at this chunk's own edge.
      */
-    private static boolean smoothTransition(LevelAccessor level, int x, int z, List<Transition>[][] transitionsAround,
-            int index, Transition center) {
+    private static boolean smoothTransition(ServerLevel level, ChunkPos pos, int x, int z, int dx, int dz,
+            List<Transition>[][] transitionsAround, int index, Transition center) {
         boolean ceiling = center.ceiling();
         int centerOriented = CaveTransitionMath.orient(center.topSolidY(), ceiling) + 1;
         int[][] around = new int[3][3];
@@ -924,14 +1020,19 @@ public final class ChunkSmoothing {
         SmoothColumnRules.Plan plan = SmoothColumnRules.plan(kind, coverIsAir, supported, centerOriented, cell);
         Anchor anchor = ceiling ? Anchor.CEILING : Anchor.FLOOR;
 
+        if (plan.outcome() == SmoothColumnRules.Outcome.BLOCKED || plan.outcome() == SmoothColumnRules.Outcome.UNCHANGED) {
+            return true; // nothing to write -- always safe to advance, no neighbour dependency involved
+        }
+        if ((dx == 0 || dx == 15 || dz == 0 || dz == 15) && !borderNeighboursReady(level, pos, dx, dz)) {
+            return false; // a real underground/overhang write here would risk Sable's own forcing fallback -- defer, don't force it ourselves
+        }
+
         switch (plan.outcome()) {
-            case BLOCKED, UNCHANGED -> {
-                return false;
-            }
             case RISE, RISE_WITH_GRASS_CONVERSION, RISE_WITH_SNOW_CONVERSION ->
                     set(level, openSide, partial(layered, plan.layers(), anchor));
             case DROP_TO_EMPTY -> set(level, top, Blocks.AIR.defaultBlockState());
             case DROP_TO_PARTIAL -> set(level, top, partial(layered, plan.layers(), anchor));
+            default -> { }
         }
         return true;
     }
